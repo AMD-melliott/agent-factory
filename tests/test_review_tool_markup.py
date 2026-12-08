@@ -45,7 +45,8 @@ class ReviewPromptTest(unittest.TestCase):
         self.assertIn("claim to have inspected files or run commands", prompt)
 
     def test_ticket_prompt_is_tool_free(self) -> None:
-        self.assert_tool_free(dispatch.review_prompt(7, "PASS"))
+        issue = {"title": "Fixture issue", "body": "Fixture acceptance criteria", "comments": []}
+        self.assert_tool_free(dispatch.review_prompt(7, "PASS", issue=issue))
 
     def test_learning_prompt_is_tool_free(self) -> None:
         self.assert_tool_free(

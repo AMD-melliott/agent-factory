@@ -29,7 +29,7 @@ class InvestigationLaneTest(unittest.TestCase):
                 dispatch.frontier(config.LABEL_INVESTIGATE)
             gh_mock.assert_called_once_with(
                 ["issue", "list", "--repo", dispatch.REPO, "--state", "open",
-                 "--label", config.LABEL_INVESTIGATE, "--json", "number,title,body,labels,assignees,createdAt"]
+                 "--label", config.LABEL_INVESTIGATE, "--limit", "1000", "--json", "number,title,body,labels,assignees,createdAt"]
             )
 
     def test_escalation_drops_the_investigation_lane_label(self) -> None:
@@ -230,7 +230,7 @@ class InvestigationLaneTest(unittest.TestCase):
                  mock.patch.object(dispatch, "review_intake_pass"), \
                  mock.patch("factory.manage.manage_pass"), \
                  mock.patch.object(dispatch, "active_tickets", return_value=[]), \
-                 mock.patch.object(dispatch, "frontier", side_effect=fake_frontier), \
+                 mock.patch.object(dispatch, "frontier_lane", side_effect=fake_frontier), \
                  mock.patch.object(dispatch, "process_ticket", side_effect=lambda issue, *a, **kw: processed.append(issue["number"])):
                 config_mock.load.return_value = cfg
                 dispatch.main(["--dry-run"])

@@ -130,8 +130,8 @@ flowchart TB
   MGR -->|"SPLIT, children opened, parent stays: manage.apply"| NT
   MGR -->|"FIX: worker round, gate, review: manage.apply"| FA
   MGR -->|"FIX fails gate, pr-tier gate, or review; kept head not the PR head plus the worker's own commits, or their lease push refused: manage.apply"| ESC
-  MGR -->|"CLOSE PR on an original ticket: manage.apply"| WONT
-  MGR -->|"CLOSE PR on a SPLIT child, issue closed not planned: manage.apply"| HUMAN
+  MGR -->|"CLOSE with or without a PR on an original ticket: manage.apply"| WONT
+  MGR -->|"CLOSE with or without a PR on a SPLIT child, issue closed not planned: manage.apply"| HUMAN
   MGR -->|"RESOLVE: evidence comment, issue closed completed: manage.apply"| HUMAN
   MGR -->|"HUMAN or manager failed, label kept: manage.escalation_pass"| HUMAN
   WONT -->|"a human decides: config.LABELS"| HUMAN
@@ -142,6 +142,31 @@ flowchart TB
   class NV,NT,NI,INIT,RFA,FA,MERGED,RFH,WONT state
   class REPORTER,HUMAN,CI,UPSTREAM,EXTPR out
 ```
+
+## Manager CLOSE and command failures
+
+`manage.apply` treats `gh pr view agent/<ticket>` reporting "no pull requests
+found", or returning a `CLOSED` PR, as no PR. It posts the manager's reason on the
+issue, then adds `wontfix-proposal` to an original human issue (leaving it open)
+or closes a factory-created SPLIT child as `not planned`. This applies equally
+after `no_change`, `pr_unpublished`, or `gate_failed`; escalation shape does not
+grant authority to close a human issue.
+
+A `MERGED` PR or an open PR targeting a base other than the configured target
+remains a mechanism failure, not the no-PR path (#534, rocm-cli #69 shape).
+A merged change is already landed; CLOSE must not reinterpret it as rejected
+work. A different-base PR is outside the configured target's authority. Neither
+case posts the CLOSE comment, closes the PR/issue, or adds `wontfix-proposal`;
+the recorded decision is left for a human, never automatically replayed.
+The escalation path records `github_command_failed`; the PR frontier retains
+its existing `pr_frontier_failed` reason.
+
+Manager lifecycle exits with `reason=github_command_failed` include an `error`
+field: the failing command's stderr, token-redacted before retaining its last
+2,000 characters, using the same `dispatch.stderr_tail` policy as command logs.
+Without stderr (including validation and OS errors), the redacted exception
+text is retained instead. Expected missing-PR errors consumed by a successful
+CLOSE do not add an error to the exit.
 
 ## Gaps
 
