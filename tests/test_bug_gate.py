@@ -107,6 +107,64 @@ class BugReproductionGateTest(unittest.TestCase):
             self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
             self.assertIn("- bug-repro-head: PASS", report)
 
+
+    def test_backticked_handoff_id_reaches_reproduction_gate_bare(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repository(Path(directory))
+            add_repro(repo)
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "fix bug")
+            flags = dispatch.gate_flags(
+                None, {"bug"}, "", f"Repro test: `{TEST_ID}`"
+            )
+
+            code, report = run_gate(
+                repo, "--bug", "--repro-test", flags["repro_test"]
+            )
+            self.assertEqual(code, 0, report)
+            self.assertEqual(flags["repro_test"], TEST_ID)
+            self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
+            self.assertIn("- bug-repro-head: PASS", report)
+
+    def test_plain_handoff_id_reaches_reproduction_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repository(Path(directory))
+            add_repro(repo)
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "fix bug")
+            flags = dispatch.gate_flags(
+                None, {"bug"}, "", f"Repro test: {TEST_ID}"
+            )
+
+            code, report = run_gate(
+                repo, "--bug", "--repro-test", flags["repro_test"]
+            )
+            self.assertEqual(code, 0, report)
+            self.assertEqual(flags["repro_test"], TEST_ID)
+            self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
+            self.assertIn("- bug-repro-head: PASS", report)
+
+    def test_backticked_missing_handoff_id_still_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repository(Path(directory))
+            add_repro(repo)
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "fix bug")
+            missing = f"{TEST_ID}.missing"
+            flags = dispatch.gate_flags(
+                None, {"bug"}, "", f"Repro test: `{missing}`"
+            )
+
+            code, report = run_gate(
+                repo, "--bug", "--repro-test", flags["repro_test"]
+            )
+            self.assertEqual(code, 1, report)
+            self.assertEqual(flags["repro_test"], missing)
+            self.assertIn(
+                f"no bug-ticket commit adds declared reproduction test `{missing}`",
+                report,
+            )
+
     def test_test_that_passes_before_fix_does_not_reproduce_bug(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = repository(Path(directory), fixed=True)
@@ -333,6 +391,34 @@ class BugGateDispatchTest(unittest.TestCase):
             dispatch.gate_flags(None, {"bug"}, "", f"Repro test: {TEST_ID}"),
             {"protected_override": False, "bug": True, "repro_test": TEST_ID},
         )
+
+    def test_gate_flags_strip_one_matching_quote_pair_from_repro_id(self) -> None:
+        for quote in ("`", '"', "'"):
+            with self.subTest(quote=quote):
+                flags = dispatch.gate_flags(
+                    None, {"bug"}, "", f"Repro test: {quote}{TEST_ID}{quote}"
+                )
+                self.assertEqual(flags["repro_test"], TEST_ID)
+
+        flags = dispatch.gate_flags(
+            None, {"bug"}, "", f"Repro test: `'{TEST_ID}'`"
+        )
+        self.assertEqual(flags["repro_test"], f"'{TEST_ID}'")
+
+    def test_gate_flags_preserve_malformed_repro_id_quotes(self) -> None:
+        for repro in ("`", "`'", "'`"):
+            with self.subTest(repro=repro):
+                flags = dispatch.gate_flags(
+                    None, {"bug"}, "", f"Repro test: {repro}"
+                )
+                self.assertEqual(flags["repro_test"], repro)
+
+        for repro in ("``", '""', "''"):
+            with self.subTest(repro=repro):
+                flags = dispatch.gate_flags(
+                    None, {"bug"}, "", f"Repro test: {repro}"
+                )
+                self.assertNotIn("repro_test", flags)
 
     def test_gate_trace_contains_both_reproduction_results(self) -> None:
         report = (
@@ -738,6 +824,45 @@ class AuthenticatedTriageGateTest(unittest.TestCase):
             self.assertEqual(dispatch.gate_flags(
                 None, {"bug"}, "", "No repro test: worker reason", comments=[],
             ), {"protected_override": False, "bug": True})
+
+    def test_login_failure_rejects_comment_waiver_and_preserves_reproduction(self) -> None:
+        from factory import triage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = repository(root)
+            add_repro(repo)
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "fix bug")
+            fake = root / "gh"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "echo 'error connecting to api.github.com' >&2\n"
+                "exit 1\n"
+            )
+            fake.chmod(0o755)
+            comments = [{
+                "author": {"login": "factory-bot"},
+                "body": "Triage: hardware failure\nNo repro test: requires unavailable hardware",
+            }]
+            with mock.patch.dict(os.environ, {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}):
+                for handoff in ("", f"Repro test: {TEST_ID}"):
+                    with self.subTest(handoff=handoff), mock.patch.object(triage, "LOGIN", None):
+                        flags = dispatch.gate_flags(None, {"bug"}, handoff=handoff, comments=comments)
+                        self.assertNotIn("no_repro_test", flags)
+                        args = ["--bug"]
+                        if handoff:
+                            self.assertEqual(flags["repro_test"], TEST_ID)
+                            args += ["--repro-test", flags["repro_test"]]
+                        code, report = run_gate(repo, *args)
+                        self.assertNotIn("- bug-repro: SKIP", report)
+                        if handoff:
+                            self.assertEqual(code, 0, report)
+                            self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
+                            self.assertIn("- bug-repro-head: PASS", report)
+                        else:
+                            self.assertEqual(code, 1, report)
+                            self.assertIn("bug ticket needs a `Repro test:` handoff line", report)
 
     def test_non_bug_ignores_comment_exemptions_and_does_not_lookup_identity(self) -> None:
         from factory import triage

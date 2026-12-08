@@ -78,8 +78,10 @@ class PlanSummaryTest(unittest.TestCase):
             review_policy="REVIEW.md",
             main="main",
             apply_enabled=apply_enabled,
+            reviewer=["reviewer"],
             review_cmd=lambda p: ["reviewer", p],
             reviewer_json_mode=None,
+            factory=root / ".factory",
         )
 
         def fake_run(cmd, **kwargs):
@@ -100,6 +102,7 @@ class PlanSummaryTest(unittest.TestCase):
             mock.patch.object(dispatch, "cfg", cfg, create=True),
             mock.patch.object(dispatch, "REPO", "fixture/repo", create=True),
             mock.patch.object(dispatch, "EVENTS", root / "events.jsonl", create=True),
+            mock.patch.object(dispatch, "UPSTREAM", None, create=True),
             mock.patch.object(dispatch, "gh_json", side_effect=responses),
             mock.patch.object(dispatch, "run", side_effect=fake_run),
             # The launch boundary (snapshot, neutral cwd) is test_review_isolation's subject.

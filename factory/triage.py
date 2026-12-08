@@ -129,12 +129,16 @@ def _write_probe_state(path, state: dict) -> None:
 
 
 def _restart_service(service: str) -> bool:
-    result = subprocess.run(
-        ["systemctl", "--user", "restart", service],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "restart", service],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"triage probe: could not restart {service}: systemctl unavailable ({exc})", file=sys.stderr)
+        return False
     if result.returncode:
         print(
             f"triage probe: could not restart {service}: "
@@ -243,6 +247,12 @@ LABEL_TABLE = "\n".join(
 )
 
 DECISIONS = (LABEL_AGENT, LABEL_INFO, LABEL_HUMAN, LABEL_INVESTIGATE, config.LABEL_WONTFIX)
+UNPARSEABLE_REASON = "unparseable_decision"
+TRIAGE_STALLED_COMMENT = (
+    "Factory triage stalled: the local model returned an unparseable decision on two "
+    "consecutive passes. The issue remains `needs-triage` and will be retried."
+)
+
 
 
 class _Decision(dict):
@@ -290,7 +300,10 @@ def watch_filed(issue: dict) -> bool:
                                if row.get("event") == "watch" and row.get("repo", cfg.repo) == cfg.repo}:
         return True
     author = (issue.get("author") or {}).get("login") or ""
-    return bool(author) and author.casefold() == login().casefold()
+    try:
+        return bool(author) and author.casefold() == login().casefold()
+    except subprocess.CalledProcessError:
+        return False
 
 
 def deterministic_needs_info(body: str, comments: str, ops: bool = False) -> str | None:
@@ -417,13 +430,14 @@ class EndpointTimeout(SystemExit):
 
 def call_llm(messages: list[dict], execution=None) -> str:
     started = time.monotonic()
-    data = {"model": LLM_MODEL, "messages": messages, "temperature": 0.1}
+    data = {"model": LLM_MODEL, "messages": messages, "temperature": 0.1, "max_tokens": cfg.triage_max_tokens}
     if cfg.llm_api == "anthropic":
         data["messages"] = [row for row in messages if row["role"] != "system"]
         system = "\n\n".join(row["content"] for row in messages if row["role"] == "system")
         if system:
             data["system"] = system
-        data["max_tokens"] = 4096
+    elif cfg.triage_chat_template_kwargs is not None:
+        data["chat_template_kwargs"] = cfg.triage_chat_template_kwargs
     payload = json.dumps(data).encode()
     headers = request_headers(cfg, LLM_KEY, content=True)
     req = urllib.request.Request(
@@ -433,8 +447,14 @@ def call_llm(messages: list[dict], execution=None) -> str:
     )
     try:
         authenticated = bool(cfg.llm_headers or (cfg.llm_api == "anthropic" and LLM_KEY))
-        with open_request(req, timeout=cfg.triage_timeout, authenticated=authenticated) as resp:
-            body = json.load(resp)
+        state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        lock_path = state_home / "factory" / "triage-requests" / hashlib.sha256(LLM_URL.encode()).hexdigest()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Shared across repos and processes, including callers outside a triage pass.
+        with lock_path.open("a+b") as endpoint_lock:
+            fcntl.flock(endpoint_lock, fcntl.LOCK_EX)
+            with open_request(req, timeout=cfg.triage_timeout, authenticated=authenticated) as resp:
+                body = json.load(resp)
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         timed_out = isinstance(exc, TimeoutError) or (
             isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
@@ -537,6 +557,44 @@ def unchanged_since_triage(issue: dict) -> bool:
         return False
     posted = datetime.fromisoformat(comments[-1]["createdAt"])
     return datetime.fromisoformat(issue["updatedAt"]) - posted < SETTLE
+
+def _report_unparseable_streak(number: int, issue: dict, execution) -> None:
+    rows = lifecycle.read_events(cfg.factory / "events.jsonl")
+    previous = next(
+        (
+            row
+            for row in reversed(rows)
+            if row.get("event") == "lifecycle"
+            and row.get("kind") == "exit"
+            and row.get("stage") == "triage-ticket"
+            and row.get("ticket") == number
+        ),
+        None,
+    )
+    if previous is None or previous.get("reason") != UNPARSEABLE_REASON:
+        return
+    if not any(
+        comment.get("body", "").startswith(TRIAGE_STALLED_COMMENT)
+        for comment in issue.get("comments") or []
+    ):
+        gh(
+            "issue", "comment", str(number), "--body", TRIAGE_STALLED_COMMENT,
+            execution=execution,
+        )
+    if any(
+        row.get("event") == "triage_stalled"
+        and row.get("ticket") == number
+        and row.get("reason") == UNPARSEABLE_REASON
+        for row in rows
+    ):
+        return
+    from factory import dispatch
+
+    dispatch.configure(cfg)
+    dispatch.record(
+        "triage_stalled", ticket=number, stage="triage", reason=UNPARSEABLE_REASON,
+    )
+
 
 
 def triage_issue(issue: dict, execution=None) -> dict | None:
@@ -687,11 +745,20 @@ def list_needs_triage(execution=None) -> list[int]:
         LABEL_TRIAGE,
         "--state",
         "open",
+        "--limit",
+        "1000",
         "--json",
         "number",
         execution=execution,
     )
-    return [item["number"] for item in json.loads(raw)]
+    issues = json.loads(raw)
+    if len(issues) > 999:
+        print("WARN triage: needs-triage listing reached --limit 1000; older issues may be omitted",
+              file=sys.stderr)
+        if execution:
+            execution.commit()
+            execution.emit("warning", code="listing_saturated", listing="needs-triage", limit=1000)
+    return [item["number"] for item in issues]
 
 
 def timeouts_last(numbers: list[int]) -> list[int]:
@@ -726,6 +793,9 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
     configure(config.load())
+    if cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host:
+        print(f"triage: skipped, triage host is {cfg.triage_host}")
+        return 0
 
     recording = not (args.replay or args.dry_run)
     with (
@@ -741,7 +811,14 @@ def execute(args: argparse.Namespace, execution) -> int:
     replay = bool(args.replay)
     from factory.plan import is_initiative  # plan -> evidence -> dashboard: import lazily
 
-    if not (replay or args.dry_run) and (refused := identity_mismatch()):
+    try:
+        refused = None if replay or args.dry_run else identity_mismatch()
+    except subprocess.CalledProcessError as exc:
+        print(f"triage refused to post: GitHub login lookup failed: {exc.stderr.strip()}", file=sys.stderr)
+        if execution:
+            execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+        return 1
+    if refused:
         print(f"triage refused to post: {refused}. Run it from the factory unit, whose "
               "[install].dispatch_env selects the dispatcher's gh config.", file=sys.stderr)
         if execution:
@@ -801,8 +878,9 @@ def execute(args: argparse.Namespace, execution) -> int:
                         if decision is None:
                             if ticket_execution:
                                 ticket_execution.outcome = "unknown"
-                                ticket_execution.reason = "unparseable_decision"
-                            outcome, reason = "unknown", "unparseable_decision"
+                                ticket_execution.reason = UNPARSEABLE_REASON
+                                _report_unparseable_streak(number, issue, ticket_execution)
+                            outcome, reason = "unknown", UNPARSEABLE_REASON
                             print(
                                 f"#{number}: model returned unparseable JSON twice; skipping",
                                 file=sys.stderr,

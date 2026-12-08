@@ -17,8 +17,11 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from factory import darwin_observer, platform_identity
+
 CONTEXT_ENV = "FACTORY_LIFECYCLE_CONTEXT"
 _CURRENT = contextvars.ContextVar("factory_execution", default=None)
+_READ_SESSION = contextvars.ContextVar("factory_journal_reader", default=None)
 _UNKNOWN_HOST = str(uuid.uuid4())
 _IDENTITY_FIELDS = (
     "dispatcher_run_id", "root_execution_id", "execution_id", "parent_execution_id",
@@ -91,12 +94,13 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _rows(handle) -> list[dict]:
-    handle.seek(0)
+def _rows(handle, start: int = 0) -> list[dict]:
+    handle.seek(start)
     rows = []
     for line in handle:
         if not line.endswith(b"\n"):
-            continue
+            handle.seek(-len(line), os.SEEK_CUR)
+            break
         try:
             row = json.loads(line)
         except (ValueError, UnicodeError):
@@ -198,8 +202,83 @@ def append(path: Path, row: dict) -> None:
         _write(handle, row)
 
 
+class _JournalReader:
+    """A pass-local cursor; only committed append tails are decoded again."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+        self.rows = []
+        self.segments = None
+        self.archives = {}
+
+    def read(self) -> list[dict]:
+        if self.handle is None:
+            try:
+                self.handle = self.path.open("rb")
+            except FileNotFoundError:
+                return []
+        handle = self.handle
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        try:
+            segments = []
+            for n in _segments(self.path):
+                path = _segment(self.path, n)
+                stat = path.stat()
+                segments.append((path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)))
+            # Rotation rewrites the live inode. Rebuild the ordered view, reusing
+            # immutable gzip contents even when rotation renumbers their paths.
+            signature = tuple(key for _, key in segments)
+            size = handle.seek(0, os.SEEK_END)  # Discard buffered bytes before observing writers.
+            if signature != self.segments or size < self.offset:
+                archives = {}
+                rows = []
+                for path, key in segments:
+                    if key in self.archives:
+                        archived = self.archives[key]
+                    else:
+                        with gzip.open(path, "rb") as archive:
+                            archived = _rows(archive)
+                    archives[key] = archived
+                    rows.extend(archived)
+                self.archives = archives
+                self.rows = rows
+                self.offset = 0
+                self.segments = signature
+            self.rows.extend(_rows(handle, start=self.offset))
+            self.offset = handle.tell()
+            return self.rows.copy()  # Preserve read_events' independent snapshot for each caller.
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def journal_read_session(path: Path):
+    """Reuse history within a synchronous pass, refreshing tails under each read's flock.
+
+    Unlike journal_snapshot, no journal lock is held across caller actions.
+    Missing journals remain missing; sessions open lazily and never escape the pass.
+    """
+    path = Path(path)
+    current = _READ_SESSION.get()
+    if current is not None and current.path == path:
+        yield
+        return
+    reader = _JournalReader(path)
+    token = _READ_SESSION.set(reader)
+    try:
+        yield
+    finally:
+        _READ_SESSION.reset(token)
+        if reader.handle is not None:
+            reader.handle.close()
+
+
 def read_events(path: Path) -> list[dict]:
     """Read committed JSON objects from gzip segments and the live journal, oldest first."""
+    reader = _READ_SESSION.get()
+    if reader is not None and reader.path == Path(path):
+        return reader.read()
     try:
         with Path(path).open("rb") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH)
@@ -234,6 +313,8 @@ def journal_snapshot(
 
 
 def _boot_id() -> str | None:
+    if platform_identity.darwin():
+        return platform_identity.boot_id()
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
     except OSError:
@@ -242,6 +323,8 @@ def _boot_id() -> str | None:
 
 def _process(pid: int) -> dict:
     """Read Linux identity; /proc stat starttime is field 22, not process age."""
+    if platform_identity.darwin():
+        return platform_identity.process(pid)
     directory = Path("/proc") / str(pid)
     text = (directory / "stat").read_text()
     fields = text[text.rfind(")") + 2:].split()
@@ -261,6 +344,8 @@ def _identity(pid: int) -> dict:
 
 
 def _process_state(identity: dict | None) -> str:
+    if platform_identity.darwin():
+        return platform_identity.process_state(identity)
     if not isinstance(identity, dict):
         return "unknown"
     if (type(identity.get("pid")) is not int or identity["pid"] <= 0
@@ -324,6 +409,8 @@ def _lock_state(lock: dict) -> str:
 
 
 def _host_id() -> str | None:
+    if platform_identity.darwin():
+        return platform_identity.host_id()
     try:
         machine = Path("/etc/machine-id").read_text().strip()
     except OSError:
@@ -347,27 +434,47 @@ def _resource(journal: Path, path: str | Path, scope: str) -> dict:
             "host_id": host, "repository": repository, "lock": _lock(canonical)}
 
 
+def _flock_holders(lock: dict, lines) -> list[int]:
+    holders = set()
+    for line in lines:
+        fields = line.removeprefix("lock:").split()
+        if len(fields) != 8 or fields[1] != "FLOCK":
+            continue  # Blocked lines have "->" here; POSIX locks are not our flock.
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+                os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
+            holders.add(int(fields[4]))
+    return sorted(holders)
+
+
 def _lock_holders(lock: dict) -> list[int] | None:
     """Kernel FLOCK owners, not waiters; None means attribution unavailable."""
     if lock["device"] is None or lock["inode"] is None:
         return None
+    if platform_identity.darwin():
+        return platform_identity.lock_holders(lock)
     try:
-        lines = Path("/proc/locks").read_text().splitlines()
-    except OSError:
+        holders = _flock_holders(lock, Path("/proc/locks").read_text().splitlines())
+    except (OSError, ValueError):
         return None
-    holders = []
-    try:
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 8 or fields[1] != "FLOCK":
-                continue  # Blocked lines have "->" here; POSIX locks are not our flock.
-            major, minor, inode = fields[5].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == (
-                    os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
-                holders.append(int(fields[4]))
-    except (ValueError, IndexError):
-        return None
-    return sorted(set(holders))
+    if holders:
+        return holders
+    # /proc/locks resumes by list position between seq_file pages. Unrelated
+    # unlocks can move a stable holder behind that cursor. Per-fd records do not
+    # traverse the global table; consult them once, not by retrying that table.
+    holders = set()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            for descriptor in (process / "fdinfo").iterdir():
+                try:
+                    holders.update(_flock_holders(lock, descriptor.read_text().splitlines()))
+                except (OSError, ValueError):
+                    continue  # A descriptor can close or be reused while inspecting it.
+        except OSError:
+            continue  # An exiting or inaccessible process has no readable fd evidence.
+    return sorted(holders)
 
 
 def _owner(event: dict) -> dict:
@@ -405,6 +512,7 @@ class Execution:
         self.stage = stage
         self.outcome = "completed"
         self.reason = None
+        self.error = None
         self.process = _identity(os.getpid())
         self.locks = list(inherited.get("locks", []))
         if lock is not None:
@@ -432,6 +540,8 @@ class Execution:
         }
 
     def emit(self, kind: str, **fields) -> dict:
+        if kind == "exit" and self.error is not None:
+            fields["error"] = self.error
         if kind == "lock_acquired":
             self.locks.append(_lock(fields["lock"]))
         elif kind == "lock_released":
@@ -639,53 +749,93 @@ def _lifecycle(row: dict) -> bool:
                        or row["kind"] == "lock_released" and row.get("acquisition_id") is None))))
 
 
-def _descendants(executions: list[dict]) -> dict[str, dict]:
-    """Find tagged/reparented children and ordinary live ancestry in one proc scan."""
+def _open_children(events: list[dict]) -> list[dict]:
+    children = {}
+    for event in events:
+        child = event.get("child_process")
+        if event["kind"] == "child_start" and isinstance(child, dict):
+            children[child.get("pid")] = child
+        elif event["kind"] == "child_exit":
+            children.pop((child or {}).get("pid"), None)
+    return [child for child in children.values() if isinstance(child, dict)]
+
+
+def _descendants(executions: list[dict], recorded: dict | None = None) -> dict[str, dict]:
+    """Find tagged/reparented children and ordinary live ancestry in one proc scan.
+
+    Darwin membership is a context tag or a start-validated ancestor chain.
+    Recorded children supplement that only when their context read is unknown.
+    Same-uid processes that are neither tagged nor on that chain are ignored.
+    """
     found = {entry["execution_id"]: {"processes": [], "complete": True} for entry in executions}
     if not executions:
         return found
+    recorded = recorded or {}
     uids = {(entry.get("process") or {}).get("uid") for entry in executions}
+    origins = []
+    for entry in executions:
+        process = entry.get("process") or {}
+        origins.append({
+            "execution_id": entry.get("execution_id"),
+            "boot_id": process.get("boot_id"),
+            "pid": process.get("pid"),
+            "start_ticks": process.get("start_ticks"),
+            "uid": process.get("uid"),
+        })
     for entry in executions:
         if type((entry.get("process") or {}).get("uid")) is not int:
             found[entry["execution_id"]]["complete"] = False
     processes = {}
     contexts = {}
-    try:
-        directories = list(Path("/proc").iterdir())
-    except OSError:
-        for evidence in found.values():
-            evidence["complete"] = False
-        return found
-    for directory in directories:
-        if not directory.name.isdecimal():
-            continue
+    unknown_context: set[int] = set()
+    # Linux: enumerate /proc and extract CONTEXT_ENV from environ for tagged causality.
+    if not platform_identity.darwin():
         try:
-            if directory.stat().st_uid not in uids:
+            directories = list(Path("/proc").iterdir())
+        except OSError:
+            for evidence in found.values():
+                evidence["complete"] = False
+            return found
+        for directory in directories:
+            if not directory.name.isdecimal():
                 continue
-            process = _process(int(directory.name))
-            if process["state"] in {"Z", "X"}:
-                continue
-            processes[process["pid"]] = process
-            data = (directory / "environ").read_bytes()
-            prefix = CONTEXT_ENV.encode() + b"="
-            for item in data.split(b"\x00"):
-                if item.startswith(prefix):
-                    try:
-                        context = json.loads(item[len(prefix):])
-                        if isinstance(context, dict):
-                            contexts[process["pid"]] = context
-                    except (ValueError, UnicodeError):
-                        pass
-                    break
-        except FileNotFoundError:
-            continue  # A process disappearing during enumeration cannot still be live.
-        except (OSError, ValueError, IndexError):
-            for entry in executions:
-                found[entry["execution_id"]]["complete"] = False
+            try:
+                if directory.stat().st_uid not in uids:
+                    continue
+                process = _process(int(directory.name))
+                if process["state"] in {"Z", "X"}:
+                    continue
+                processes[process["pid"]] = process
+                data = (directory / "environ").read_bytes()
+                prefix = CONTEXT_ENV.encode() + b"="
+                for item in data.split(b"\x00"):
+                    if item.startswith(prefix):
+                        try:
+                            context = json.loads(item[len(prefix):])
+                            if isinstance(context, dict):
+                                contexts[process["pid"]] = context
+                        except (ValueError, UnicodeError, RecursionError):
+                            pass
+                        break
+            except FileNotFoundError:
+                continue  # A process disappearing during enumeration cannot still be live.
+            except (OSError, ValueError, IndexError):
+                for entry in executions:
+                    found[entry["execution_id"]]["complete"] = False
+    else:
+        processes, contexts, unknown_context, complete = darwin_observer.scan(
+            CONTEXT_ENV, uids, origins)
+        if not complete:
+            for evidence in found.values():
+                evidence["complete"] = False
     for entry in executions:
         execution_id = entry["execution_id"]
         owner = entry.get("process") or {}
+        included = []
         for pid, process in processes.items():
+            if type(process.get("start_ticks")) is not int:
+                found[execution_id]["complete"] = False
+                continue
             context = contexts.get(pid, {})
             tagged = (context.get("schema_version") == 1
                       and isinstance(context.get("execution_ids"), list)
@@ -693,7 +843,7 @@ def _descendants(executions: list[dict]) -> dict[str, dict]:
             cursor = process
             seen = set()
             descendant = False
-            while cursor["pid"] not in seen:
+            while cursor is not None and cursor["pid"] not in seen and type(cursor.get("start_ticks")) is int:
                 seen.add(cursor["pid"])
                 if (cursor["pid"] == owner.get("pid")
                         and cursor["start_ticks"] == owner.get("start_ticks")
@@ -701,10 +851,19 @@ def _descendants(executions: list[dict]) -> dict[str, dict]:
                     descendant = pid != owner["pid"]
                     break
                 cursor = processes.get(cursor["ppid"])
-                if cursor is None:
-                    break
             if tagged or descendant:
-                found[execution_id]["processes"].append(process)
+                included.append(process)
+        for child in recorded.get(execution_id, []):
+            pid = child.get("pid")
+            process = processes.get(pid)
+            if (process is None or pid not in unknown_context or process in included
+                    or process.get("start_ticks") != child.get("start_ticks")
+                    or process.get("boot_id") != child.get("boot_id")
+                    or type(process.get("start_ticks")) is not int
+                    or process.get("state") in {"Z", "X"}):
+                continue
+            included.append(process)
+        found[execution_id]["processes"].extend(included)
     return found
 
 
@@ -769,7 +928,8 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
         launched = [events[0] for events in open_groups if events[0]["execution_id"] in launched_ids]
         descendants = {events[0]["execution_id"]: {"processes": [], "complete": True}
                        for events in open_groups}
-        descendants.update(_descendants(launched))
+        recorded = {events[0]["execution_id"]: _open_children(events) for events in open_groups}
+        descendants.update(_descendants(launched, recorded))
         for execution_id in launched_ids:
             if execution_id in descendants:
                 # Reparented children may exec with a scrubbed environment; a proc scan
@@ -912,7 +1072,8 @@ def resources(path: Path, paths=(), *, rows: list[dict] | None = None, handle=No
                 "resource": resource, "state": lock_state,
                 "ownership": "confirmed" if owner else "none" if lock_state == "free" else "unknown",
                 "owner": owner, "requests": pending,
-                "evidence": {"lock_state": lock_state, "attribution": "proc_locks" if holders is not None else "unavailable",
+                "evidence": {"lock_state": lock_state, "attribution": (
+                    "lsof" if platform_identity.darwin() else "proc_locks") if holders is not None else "unavailable",
                              "holder_pids": holders},
             }
             previous = observations.get(key)
