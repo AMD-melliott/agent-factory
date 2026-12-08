@@ -30,6 +30,7 @@ class ReadinessTest(unittest.TestCase):
         self.statuses = []
         self.rows = [{"name": "gate", "bucket": "pass", "link": ""}]
         self.error = None
+        self.stderr = ""
         self.enterContext(mock.patch.object(dispatch, "run", side_effect=self.run_gh))
 
     def run_gh(self, cmd, **kwargs):
@@ -39,6 +40,8 @@ class ReadinessTest(unittest.TestCase):
             value = {"headRefOid": self.pr["head"]["sha"]}
         elif cmd[:2] == ["gh", "api"]:
             endpoint = cmd[2]
+            if self.error and self.error in endpoint and self.stderr:
+                return subprocess.CompletedProcess(cmd, 1, "unavailable", self.stderr)
             if self.error and self.error in endpoint:
                 return subprocess.CompletedProcess(cmd, 1, "unavailable", "")
             if "/pulls/" in endpoint:
@@ -87,6 +90,58 @@ class ReadinessTest(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 self.error = endpoint
                 self.assert_pending()
+
+    def rules_unreadable(self, stderr: str) -> None:
+        self.error, self.stderr = "/rules/branches/", stderr
+
+    PLAN_GATED = ("gh: Upgrade to GitHub Pro or make this repository public to enable this "
+                  "feature. (HTTP 403)\n")
+
+    def test_plan_gated_rulesets_mean_none_required(self):
+        for stderr in (self.PLAN_GATED, "gh: Not Found (HTTP 404)\n"):
+            with self.subTest(stderr=stderr):
+                self.rules_unreadable(stderr)
+                with mock.patch.object(dispatch, "log"):
+                    self.assertEqual({row["bucket"] for row in dispatch.pr_checks(573, self.HEAD)}, {"pass"})
+
+    def test_plan_gated_rulesets_keep_github_policy_veto(self):
+        self.rules_unreadable(self.PLAN_GATED)
+        for state in ("blocked", "unknown"):
+            with self.subTest(state=state):
+                self.pr["mergeable_state"] = state
+                with mock.patch.object(dispatch, "log"):
+                    self.assert_pending()
+
+    def test_plan_gated_rulesets_keep_head_recheck(self):
+        self.rules_unreadable(self.PLAN_GATED)
+        with mock.patch.object(dispatch, "log"):
+            self.assert_pending_for(573, "0" * 40)
+
+    def assert_pending_for(self, pr: int, head: str) -> None:
+        self.assertIn("pending", {row["bucket"] for row in dispatch.pr_checks(pr, head)})
+
+    def test_other_ruleset_failures_fail_closed(self):
+        for stderr in ("gh: Server Error (HTTP 500)\n",
+                       "gh: API rate limit exceeded for user. (HTTP 403)\n",
+                       "gh: Must have admin rights to Repository. (HTTP 403)\n",
+                       "error connecting to api.github.com\n", ""):
+            with self.subTest(stderr=stderr):
+                self.rules_unreadable(stderr)
+                with mock.patch.object(dispatch, "log") as log:
+                    self.assert_pending()
+                log.assert_not_called()
+
+    def test_unreadable_rulesets_log_once_per_pass(self):
+        self.rules_unreadable(self.PLAN_GATED)
+        with mock.patch.object(dispatch, "log") as log:
+            dispatch.pr_checks(573, self.HEAD)
+            dispatch.pr_checks(574, self.HEAD)
+        self.assertEqual(log.call_count, 1)
+        self.assertIn("HTTP 403", log.call_args.args[0])
+        dispatch.configure(dispatch.cfg)  # a new pass logs again
+        with mock.patch.object(dispatch, "log") as log:
+            dispatch.pr_checks(573, self.HEAD)
+        self.assertEqual(log.call_count, 1)
 
     def test_latest_required_run_cannot_inherit_old_success(self):
         self.checks.insert(0, {**self.checks[0], "id": 11, "status": "queued",
