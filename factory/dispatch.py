@@ -89,6 +89,8 @@ UNAVAILABLE_WORKERS: dict[str, str] = {}
 VERIFIED_WORKERS: set[str] = set()
 # Tickets this pass escalated: no owner can have released them yet (see `observe_owner_requeue`).
 _ESCALATED: set[int] = set()
+# Repositories whose branch rulesets were unreadable this pass (logged once per pass).
+_RULESETS_UNREADABLE: set[str] = set()
 PR_GATE_WAIT = "WAIT"
 
 
@@ -114,6 +116,7 @@ def configure(c: Config) -> None:
     UNAVAILABLE_WORKERS.clear()
     VERIFIED_WORKERS.clear()
     _ESCALATED.clear()
+    _RULESETS_UNREADABLE.clear()
     host_claim_login.cache_clear()
 
 
@@ -4569,6 +4572,16 @@ def signoff() -> str:
     return f"Signed-off-by: {name} <{email}>"
 
 
+class _GitHubEvidenceError(ValueError):
+    """A failed `gh api` read; `status` is the HTTP status gh reports on stderr, if any."""
+
+    def __init__(self, stderr: str):
+        super().__init__("GitHub evidence unavailable")
+        self.stderr = stderr
+        match = re.search(r"\(HTTP (\d{3})\)", stderr)
+        self.status = int(match[1]) if match else None
+
+
 def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = False) -> list[dict]:
     """Supplement display rows with exact-head ruleset evidence and GitHub's policy veto."""
     pending = [{"name": "required CI evidence unavailable", "bucket": "pending", "link": ""}]
@@ -4577,8 +4590,23 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
         proc = run(["gh", "api", f"repos/{REPO}/{endpoint}",
                     *(["--paginate", "--slurp"] if pages else [])], check=False)
         if proc.returncode:
-            raise ValueError("GitHub evidence unavailable")
+            raise _GitHubEvidenceError(proc.stderr or "")
         return json.loads(proc.stdout)
+
+    def branch_rules(base: str) -> list[dict]:
+        """Required rulesets for `base`. A plan-gated 403 (private repo on a free plan) or a
+        404 means no ruleset can apply: none required. Any other failure fails closed."""
+        try:
+            return [rule for page in api(
+                f"rules/branches/{quote(base, safe='')}?per_page=100", pages=True,
+            ) for rule in page]
+        except _GitHubEvidenceError as exc:
+            if not (exc.status == 404 or (exc.status == 403 and "Upgrade to GitHub Pro" in exc.stderr)):
+                raise
+            if REPO not in _RULESETS_UNREADABLE:
+                _RULESETS_UNREADABLE.add(REPO)
+                log(f"rulesets for {REPO} unreadable (HTTP {exc.status}); no required ruleset checks")
+            return []
 
     try:
         current = api(f"pulls/{pr}")
@@ -4586,9 +4614,7 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
         if not head or not base or (expected is not None and head != expected):
             return pending
         states = {"clean", "unstable"} | ({"behind", "dirty"} if allow_behind else set())
-        rules = [rule for page in api(
-            f"rules/branches/{quote(base, safe='')}?per_page=100", pages=True,
-        ) for rule in page]
+        rules = branch_rules(base)
         required = [check for rule in rules if rule["type"] == "required_status_checks"
                     for check in rule["parameters"]["required_status_checks"]]
         rows = []
