@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, manage
+from tests.gh_helpers import owner_state_default, owner_state_json
 
 os.environ.pop(lifecycle.CONTEXT_ENV, None)  # never journal fixture rows into a live dispatcher's journal
 
@@ -84,12 +85,22 @@ class FakeGitHub:
         if args[0] == "api" and "/compare/" in args[1]:
             head = args[1].rsplit("...", 1)[1]
             return {"behind_by": int(git(self.origin, "rev-list", "--count", f"{head}..main"))}
+        if (default := owner_state_default(args)) is not NotImplemented:
+            return default
         raise AssertionError(args)
 
     def run(self, cmd, *args, **kwargs):
         if cmd[0] != "gh":
             return self.real_run(cmd, *args, **kwargs)
         self.calls.append(cmd)
+        if cmd[1] == "api" and "/pulls/" in cmd[2]:
+            value = {"head": {"sha": self.head()}, "base": {"ref": "main"},
+                     "mergeable_state": "dirty" if git(
+                         self.origin, "rev-list", "--count", f"{self.head()}..main",
+                     ) != "0" else "clean"}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(value), "")
+        if cmd[1] == "api" and "/rules/branches/" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, "[[]]", "")
         if cmd[1] == "api":  # issue dependencies: none
             return subprocess.CompletedProcess(cmd, 0, "[]", "")
         flags = dict(pairwise(cmd))
@@ -455,7 +466,7 @@ class ManagerFixAheadTest(unittest.TestCase):
               "baseRefName": "main", "reviewDecision": ""}
         logfile = self.root / "attempt.log"
         with mock.patch.object(dispatch, "run", side_effect=run), \
-                mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(return_value=pr)), \
                 mock.patch.object(dispatch, "worker_round",
                                   side_effect=lambda *a, **k: (True, "ok", logfile, git(self.wt, "rev-parse", "HEAD"))) as worker, \
                 mock.patch.object(dispatch, "pr_gate_and_review", return_value=("APPROVE", "fine", False)), \
@@ -752,6 +763,8 @@ class TriageExemptionRegateTest(unittest.TestCase):
         self.addCleanup(self.login.stop)
 
     def gh_json(self, args):
+        if (default := owner_state_default(args)) is not NotImplemented and args[0] == "api":
+            return default
         fields = args[args.index("--json") + 1].split(",")
         if args[:2] == ["issue", "view"]:
             self.requests.append(fields)

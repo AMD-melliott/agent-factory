@@ -15,6 +15,7 @@ COMMANDS = {
     "verify-secrets": ("verify_secrets", "main", "check [install].env credentials are live and match installed units"),
     "inspect": ("inspection", "main", "read runtime, unit, credential-boundary, deployment and lock metadata"),
     "drain-check": ("drain", "main", "admit a scheduled pass unless District is draining (0 run, 1 skip)"),
+    "claims": ("claims", "main", "probe host-claims protocol support with --supported"),
     "triage": ("triage", "main", "label needs-triage issues with the local model"),
     "triage-probe": ("triage", "probe_main", "probe the triage endpoint and restart its configured service"),
     "dispatch": ("dispatch", "main", "one pass: sync, merge stage, claim and work tickets"),

@@ -52,10 +52,18 @@ class DashboardPortTest(unittest.TestCase):
                     self.assertEqual(rows[0]["status"], "WARN")
 
     def listener(self, host: str = "127.0.0.1") -> socket.socket:
-        listener = socket.socket()
-        listener.bind((host, 0))
-        listener.listen()
-        self.addCleanup(listener.close)
+        ipv6 = host == "::1"
+        try:
+            listener = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            if ipv6:
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.bind((host, 0))
+            listener.listen()
+        except OSError as exc:
+            if ipv6:
+                self.fail(f"IPv6 loopback ::1 unavailable: {exc}")
+            raise
         return listener
 
     def loopback_kernel(self, held: set[tuple[str, int]]) -> list[tuple[str, int]]:
@@ -109,6 +117,10 @@ class DashboardPortTest(unittest.TestCase):
         calls: list[list[str]] = []
 
         def command(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+            if cmd[:3] == ["gh", "api", "--paginate"]:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd == ["gh", "api", "user"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "factory"}), "")
             calls.append(cmd)
             if cmd[0] == "ss":
                 self.assertEqual(cmd, ["ss", "-ltnp", f"sport = :{self.cfg.dashboard_port}"])
@@ -132,7 +144,9 @@ class DashboardPortTest(unittest.TestCase):
         with patch.object(onboard.config, "load", return_value=self.cfg), \
                 patch.object(onboard.config, "host_config", return_value={}), \
                 patch.object(onboard.config, "host_config_path", return_value=self.host_path), \
+                patch("factory.claims.repository_host_problem", return_value=None), \
                 patch.object(onboard, "sh", side_effect=command), \
+                patch.object(onboard, "sh", side_effect=lambda cmd, env=None, **kwargs: command(cmd, **kwargs)), \
                 patch.object(onboard.shutil, "which", return_value="/bin/tool"), \
                 patch.object(triage.urllib.request, "urlopen", return_value=MagicMock()), \
                 redirect_stdout(output):
@@ -235,17 +249,9 @@ class DashboardPortTest(unittest.TestCase):
         self.assertIn("ss", row["detail"])
 
     def test_doctor_ignores_a_listener_on_an_unrelated_address(self) -> None:
-        if platform_identity.darwin():
-            self.assert_foreign_loopback_unavailable()
-            # SIMULATION: no 127.0.0.2 alias exists here, so the port is free and the
-            # scripted `ss` row below is never consulted (native binds decide on Darwin).
-            probe = self.listener()
-            self.cfg.dashboard_port = probe.getsockname()[1]
-            probe.close()
-        else:
-            listener = self.listener("127.0.0.2")
-            self.cfg.dashboard_port = listener.getsockname()[1]
-        ss = subprocess.CompletedProcess([], 0, self.ss_line("127.0.0.2", self.cfg.dashboard_port, "foreign", 4321), "")
+        listener = self.listener("::1")
+        self.cfg.dashboard_port = listener.getsockname()[1]
+        ss = subprocess.CompletedProcess([], 0, self.ss_line("::1", self.cfg.dashboard_port, "foreign", 4321), "")
         code, output, _ = self.doctor(ss)
         row = next(row for row in json.loads(output)["rows"] if row["label"] == f"dashboard port {self.cfg.dashboard_port}")
         self.assertEqual((code, row["status"]), (0, "PASS"))
@@ -290,27 +296,19 @@ class DashboardPortTest(unittest.TestCase):
         self.assertIn("foreign", row["detail"])
 
     def test_install_refuses_foreign_holder_before_writing_or_mutating_systemd(self) -> None:
-        if platform_identity.darwin():
-            self.assert_foreign_loopback_unavailable()
-            probe = self.listener()
-            self.cfg.dashboard_port = probe.getsockname()[1]
-            probe.close()
-            reason = f"cannot be bound: {os.strerror(errno.EADDRNOTAVAIL)}"
-        else:
-            listener = self.listener("127.0.0.2")
-            self.cfg.dashboard_port = listener.getsockname()[1]
-            reason = "is in use by foreign-server"
+        listener = self.listener("127.0.0.1")
+        self.cfg.dashboard_port = listener.getsockname()[1]
         units = self.root / "units"
         units.mkdir()
         sentinel = units / "factory-widgets.service"
         sentinel.write_text("unchanged\n")
         before = {path.name: path.read_text() for path in units.iterdir()}
-        ss = subprocess.CompletedProcess([], 0, self.ss_line("127.0.0.2", self.cfg.dashboard_port, "foreign-server", 4321), "")
-        code, _, stderr, calls, _ = self.install(["--dashboard", "--host", "127.0.0.2"], ss)
+        ss = subprocess.CompletedProcess([], 0, self.ss_line("127.0.0.1", self.cfg.dashboard_port, "foreign-server", 4321), "")
+        code, _, stderr, calls, _ = self.install(["--dashboard", "--host", "127.0.0.1"], ss)
         self.assertEqual(code, 1)
         self.assertEqual(
             stderr,
-            f"factory dashboard: port {self.cfg.dashboard_port} on 127.0.0.2 {reason}; "
+            f"factory dashboard: port {self.cfg.dashboard_port} on 127.0.0.1 is in use by foreign-server; "
             f'set [repo."acme/widgets".dashboard] port in {self.host_path} '
             "(each factory needs its own port)\n",
         )
@@ -362,6 +360,17 @@ class DashboardPortTest(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""))
         self.assertFalse(any(cmd[0] == "ss" or "show" in cmd for cmd in calls))
         self.assertFalse((units / "factory-widgets-dashboard.service").exists())
+
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
 
 
 if __name__ == "__main__":

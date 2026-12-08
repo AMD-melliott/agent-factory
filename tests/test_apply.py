@@ -190,7 +190,7 @@ class ApplyTest(unittest.TestCase):
                  mock.patch.object(dispatch, "initiative_kind", return_value=False), \
                  mock.patch.object(dispatch, "pr_checks") as checks:
                 dispatch.merge_pass_locked(dry_run=True)
-            checks.assert_called_once_with(3)
+            checks.assert_called_once_with(3, "c0ffee")
 
     def test_merge_stage_proceeds_when_apply_disabled_and_only_llm_approved(self) -> None:
         from unittest import mock
@@ -220,7 +220,7 @@ class ApplyTest(unittest.TestCase):
             # apply.enabled is unset for this (software) repo, so the LLM's
             # factory-approved label is still enough to reach the CI-check
             # stage even without a human review yet.
-            checks.assert_called_once_with(3)
+            checks.assert_called_once_with(3, "c0ffee")
 
     def test_apply_one_posts_to_issue_and_pr_on_success(self) -> None:
         from unittest import mock

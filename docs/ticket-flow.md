@@ -109,6 +109,8 @@ flowchart TB
   REF -->|"gate fails twice, open ticket, gate rounds left, no unauthorized protected/add-only path: reports and diff assessment recorded, claim released to same worker profile on agent/N: dispatch.refresh_pr_branch"| RFA
   REF -->|"actionable REVISE or completed survivors, open ticket and review rounds left: dispatch._record_rework"| RFA
   REV -->|"expired clean finish, actionable findings, rounds left: durable charge and claim released: dispatch._record_rework"| RFA
+  REV -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
+  REF -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
   REF -->|"conflict on a protected path without override, exhausted conflict rounds, or ticket not open; protected/add-only gate failure, exhausted gate or review rounds, closed ticket, reject, non-actionable REVISE, or head moved: dispatch.refresh_pr_branch"| ESC
   REF -->|"pushed, PR API still on the pre-push head: dispatch.review_refreshed waits, dispatch.resume_head_syncs retries the restamp and review"| REF
   REF -->|"head changed while waiting, or PR head still stale past PR_HEAD_SYNC_LIMIT: dispatch.resume_head_syncs"| ESC
@@ -120,6 +122,7 @@ flowchart TB
   NT -->|"untriaged watch issue, newest evidence 24 hours old, issue closed completed: watch.run_pass"| HUMAN
 
   %% Recovery
+  RFA -->|"expired own-host claim without completion and open PR (including missing local receipt): dispatch.process_ticket"| ESC
   ESC -->|"lane label (ready-for-agent or ready-for-investigation) swapped for ready-for-human: dispatch.escalate"| RFH
   UPSTREAM -->|"new sync ticket on a staged agent/N candidate; never moves main: dispatch.sync_pass"| RFA
   EXTPR -->|"review attempts exhausted, new issue: dispatch.review_intake_pass"| RFH
@@ -131,6 +134,7 @@ flowchart TB
   MGR -->|"AUTHORIZE adds add-only authority before requeue: manage.apply"| RFA
   MGR -->|"SPLIT, children opened, parent stays: manage.apply"| NT
   MGR -->|"FIX: worker round, gate, review: manage.apply"| FA
+  MGR -->|"FIX pr-tier mutation proof base moved: no round charged: dispatch.defer_mutation_proof"| RFA
   MGR -->|"FIX fails gate, pr-tier gate, or review; kept head not the PR head plus the worker's own commits, or their lease push refused: manage.apply"| ESC
   MGR -->|"CLOSE with or without a PR on an original ticket: manage.apply"| WONT
   MGR -->|"CLOSE with or without a PR on a SPLIT child, issue closed not planned: manage.apply"| HUMAN
@@ -201,6 +205,9 @@ CLOSE do not add an error to the exit.
 One row per function that edits labels (`--add-label`, `--remove-label`, or
 `--label` on `gh ... create`). `*` is a label chosen at runtime.
 
+The `dispatch/resolve_escalation` row is the #488 precursor contract: `/` marks
+a transition indexed now and checked against its implementation once #488 lands.
+
 | Code | Removes | Adds | Path |
 |------|---------|------|------|
 | `decisions._approve` | — | `factory-approved` | Human approve step; withdrawn again if the PR changed while labelling |
@@ -210,12 +217,14 @@ One row per function that edits labels (`--add-label`, `--remove-label`, or
 | `dispatch.approve_pr` | `factory-approved` | `factory-approved` | Approve; withdraw again if the PR changed while labelling |
 | `dispatch.delete_host_claim` | `*` | `*` | Remove the host label before deleting its last claim; restore it if comment deletion fails and the claim remains |
 | `dispatch._record_rework` | `ready-for-human` | `ready-for-agent` | Deferred actionable findings: durable round charged, packet retained, owner queue cleared and assignee removed for the next pass |
+| `dispatch.defer_mutation_proof` | `ready-for-human` | `ready-for-agent` | Mutation-proof base moved during review, refresh or manager FIX: claim released and requeued for the next pass without charging worker or review budget |
 | `dispatch.escalate` | `ready-for-agent`, `ready-for-investigation` | `ready-for-human` | Every escalation; either lane label is dropped so the frontier cannot offer the ticket again |
 | `dispatch.finish_investigation` | `ready-for-investigation` | `ready-for-human` | Investigation findings posted; routed to a human |
-| `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence |
+| `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved`, `ready-for-human` | `ready-for-agent` | Behind main: approval withdrawn before refresh; eligible conflict and repeated-gate requeues restore agent flow |
 | `dispatch.review_refreshed` | `ready-for-human` | `ready-for-agent` | High-risk reviewers disagreed after a refresh: ticket requeued to a worker with the risk packet |
+| `dispatch/resolve_escalation` | `ready-for-human` | — | Successful autonomous recovery clears the escalation and posts its resolution; no second label edit when the caller already cleared it |
 | `dispatch.review_intake_pass` | — | `ready-for-human` | New issue for an unresolved opted-in PR review |
 | `dispatch.sync_issue` | — | `ready-for-agent` | New sync ticket for new upstream commits; its `agent/N` candidate carries the merge and gate evidence |
 | `learn.promote` | — | `factory-approved` | `factory learn` PR (lessons, curate, revert-lessons) with head-bound gate PASS, reviewer APPROVE and green CI, then squash merge (`learn.promote_pass` runs it per PR); lessons/curate merges open a `promotion-open` that `learn.decide_promotions` keeps or reverts |
@@ -230,8 +239,16 @@ Every reason string passed to `dispatch.escalate`, the
 `withdraw` helpers in `dispatch.refresh_pr_branch`, `dispatch.review_refreshed` and
 `dispatch.resume_head_syncs`, or recorded as an `escalate` event. `{}` is a runtime value.
 
+High-risk review passes through a dynamic diagnostic when the recorded attempt
+lacks `worker_model`. Ticket, refresh and manager FIX paths machine-escalate with
+`missing_worker_provenance` before reviewer launch; configure an explicit worker
+model and run a new worker attempt.
+
 | Code | Reason | Edge |
 |------|--------|------|
+| `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
+| `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
+| `dispatch.process_ticket` | ``shared requeue decision unavailable: {}; refusing to resume`` | Bound-host admission cannot read shared claim/decision comments → escalate rather than resume a kept checkout |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |
@@ -250,9 +267,11 @@ Every reason string passed to `dispatch.escalate`, the
 | `dispatch.process_ticket` | ``approval evidence, head, or human review state changed before approval`` | review → escalate |
 | `dispatch.finish_investigation` | ``investigation produced no findings report`` | investigation → escalate |
 | `dispatch.process_ticket` | ``dispatcher error: {}; worktree kept at {}`` | any post-claim exception → escalate (`dispatcher_error`), then re-raised; a `LeaseRefused` from `dispatch.push_agent` escalates as `lease_refused` with its own message |
+| `dispatch.process_ticket` | ``own-host claim expired during an unfinished attempt with an open PR; worktree kept at {}; local HEAD {}; remote agent/{} {}; resume agent/{} after merging {}`` | Elected own-host attempt interrupted before completion, including missing local receipts → escalate (`dispatcher_error`) with a nonce-bearing requeue comment; keep PR/worktree and report retained local history (unpushed SHAs when readable, unavailable otherwise) |
 | `dispatch.merge_pass_locked` | ``PR #{}: CI failed ({}); `{}` label removed`` | CI fail → escalate |
 | `dispatch.runner_unavailable` | ``PR #{}: CI runner unavailable ({}) in run {}; `{}` kept`` | CI no runner after rerun → escalate |
 | `dispatch.merge_pass_locked` | ``PR #{}: missing approval evidence bound to {}; `{}` label removed`` | CI pass, missing evidence → escalate |
+| `dispatch.merge_pass_locked` | ``PR #{}: journaled {} at {}; `{}` label removed`` | Journaled REQUEST_CHANGES or REVISE at the listed head (including COMMENT-posted reviews) → escalate (`review_revise`); `factory-approved` removed |
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
@@ -294,3 +313,16 @@ Every reason string passed to `dispatch.escalate`, the
 | `manage.apply` | ``FIX worktree head {} is not the PR head {} plus the worker's own commits; worktree kept at {}`` | manager FIX → escalate (`refresh_head`) |
 | `manage.apply` | ``FIX could not push the worker's own commits: origin/agent/{} moved since {}; worktree kept at {}`` | manager FIX → escalate (`lease_refused`) |
 | `manage.escalation_pass` | ``manager_failed`` | manager decision → human |
+
+### Reused-worktree refusals
+
+`dispatch.ensure_worktree` raises `dispatch.WorktreeRefused` before any worker
+or gate runs. The reason is passed unchanged to `dispatch.escalate`:
+
+- `uncommitted changes; agent/{}: kept HEAD {}, origin/agent/{} {}; worktree kept at {}`
+- `diverged history; agent/{}: kept HEAD {}, origin/agent/{} {}; worktree kept at {}`
+
+`dispatch.process_ticket` records these as `lease_refused`.
+`dispatch.refresh_pr_branch` removes `factory-approved` and records them as
+`refresh_head`. Both paths retain the worktree and name both SHAs (or `(none)`
+for an unpublished remote branch); neither discards changes or recuts the branch.

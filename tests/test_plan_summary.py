@@ -78,6 +78,7 @@ class PlanSummaryTest(unittest.TestCase):
             review_policy="REVIEW.md",
             main="main",
             apply_enabled=apply_enabled,
+            reviewer=["reviewer"],
             review_cmd=lambda p: ["reviewer", p],
             reviewer_json_mode=None,
             factory=root / ".factory",

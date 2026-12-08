@@ -409,6 +409,23 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         already_human = any(
             label.get("name") == LABEL_HUMAN for label in issue.get("labels", [])
         )
+
+        def record_fix_failure(code: str, reason: str) -> None:
+            # Preserve the no-repeat escalation contract, but retain the terminal FIX outcome.
+            from factory import __version__, trace
+
+            dispatch.log(f"#{n}: manager FIX failed ({code}: {reason}); ticket is already ready-for-human")
+            cause = dispatch._latest_decision_id(n, {"manager"})
+            dispatch.record("decision", **trace.decision(
+                ticket=n, stage="manager", chosen="FIX_FAILED",
+                inputs=[{"kind": "manager_packet", "ref": str(packet), "summary": reason}],
+                options=[{"option": "FIX_FAILED", "eligible": True, "reason": f"{code}: {reason}"}],
+                rationale=f"{code}: {reason}",
+                causes=[{"decision_id": cause, "relation": "follows"}] if cause else [],
+                cost=None,
+                actor={"kind": "deterministic", "name": "manage.apply", "model": None, "version": __version__},
+            ))
+
         pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", dispatch.REPO,
                                "--json", "state,headRefName,headRefOid,baseRefName,reviewDecision"])
         if pr.get("baseRefName") != cfg.main:
@@ -431,7 +448,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                     f"worktree kept at {wt}"
                 )
                 if already_human:
-                    dispatch.log(f"#{n}: manager FIX failed (refresh_head: {reason}); ticket is already ready-for-human")
+                    record_fix_failure("refresh_head", reason)
                 else:
                     dispatch.escalate(n, reason, None, code="refresh_head")
                 return
@@ -441,7 +458,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                     f"worktree kept at {wt}"
                 )
                 if already_human:
-                    dispatch.log(f"#{n}: manager FIX failed (lease_refused: {reason}); ticket is already ready-for-human")
+                    record_fix_failure("lease_refused", reason)
                 else:
                     dispatch.escalate(n, reason, None, code="lease_refused")
                 return
@@ -466,7 +483,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         if not ok:
             reason = "gate failed after manager FIX"
             if already_human:
-                dispatch.log(f"#{n}: manager FIX failed (gate_failed: {reason}); ticket is already ready-for-human")
+                record_fix_failure("gate_failed", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="gate_failed")
             return
@@ -478,32 +495,39 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         dispatch.push_agent(wt, n, lease)
         dispatch.record_risk(wt, n, gate_head)
         verdict, findings, pr_failed = dispatch.pr_gate_and_review(wt, n, report, gate_head, {})
+        if cfg.fixups:
+            gate_head = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        if verdict == dispatch.PR_GATE_WAIT:
+            dispatch.defer_mutation_proof(n, gate_head, "manager FIX")
+            return
         dispatch.pr_comment(n, findings)
         if pr_failed:
             reason = "pr checks failed"
             if already_human:
-                dispatch.log(f"#{n}: manager FIX failed (pr_checks_failed: {reason}); ticket is already ready-for-human")
+                record_fix_failure("pr_checks_failed", reason)
             else:
                 dispatch.escalate(
                     n, reason, logfile, extra="## PR-tier gate report\n\n" + findings,
                     code="pr_checks_failed",
                 )
         elif verdict is None:
-            reason = "reviewer unavailable after manager FIX"
+            failure = dispatch._PENDING_RISK.get(n, {})
+            code = failure.get("failure_code", "reviewer_unavailable")
+            reason = failure["packet"] if failure else "reviewer unavailable after manager FIX"
             if already_human:
-                dispatch.log(f"#{n}: manager FIX failed (reviewer_unavailable: {reason}); ticket is already ready-for-human")
+                record_fix_failure(code, reason)
             else:
-                dispatch.escalate(n, reason, logfile, code="reviewer_unavailable")
+                dispatch.escalate(n, reason, logfile, code=code)
         elif verdict != "APPROVE":
             reason = "review requested changes after manager FIX"
             if already_human:
-                dispatch.log(f"#{n}: manager FIX failed (review_revise: {reason}); ticket is already ready-for-human")
+                record_fix_failure("review_revise", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
         elif not dispatch.approve_pr(n, gate_head):
             reason = "approval evidence, head, or human review state changed before manager FIX approval"
             if already_human:
-                dispatch.log(f"#{n}: manager FIX failed (approval_drift: {reason}); ticket is already ready-for-human")
+                record_fix_failure("approval_drift", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="approval_drift")
         return
@@ -675,7 +699,7 @@ def viability_pass(dry_run: bool = False) -> None:
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
     for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
         issues = dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                   "--json", "number,title,body,labels", "--limit", "1000"])
+                                   "--json", "number,title,labels", "--limit", "1000"])
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:
@@ -940,6 +964,11 @@ def frontier_pass(dry_run: bool = False) -> None:
         lock_path = cfg.factory / "locks" / f"{n}.lock"
         if dispatch.lock_held(lock_path):
             continue
+        if cfg.host_name is not None:
+            elected = dispatch.elected_host_claim(dispatch.host_claims(n))
+            if elected is not None and elected["host"] != cfg.host_name:
+                dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
+                continue
         with (
             (nullcontext() if dry_run else lifecycle.scope(
                 dispatch.EVENTS, "manage", ticket=n, lazy=True
@@ -962,8 +991,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if config.LABEL_INITIATIVE in labels:
                     dispatch.log(f"PR #{number}: refused (ticket #{n} is an initiative record)")
                     continue
-                if not dry_run:
-                    dispatch.observe_owner_requeue(n, issue)
+                if not dry_run and not dispatch.observe_owner_requeue(n, issue):
+                    continue
                 events = lifecycle.read_events(dispatch.EVENTS)
                 ticket_generation = generation.current(events, n)
                 observation = observe_pr(pr, n, events)
@@ -971,7 +1000,7 @@ def frontier_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"PR #{number}: not factory-owned ({observation['owner']['relation']}); not in frontier")
                     continue
                 head = pr["headRefOid"]
-                checks = dispatch.pr_checks(number)
+                checks = dispatch.pr_checks(number, head)
                 red = [c for c in checks if c["bucket"] in ("fail", "cancel")]
                 late = undelivered(observation, events, n)
                 if ticket_generation.awaiting_attempt:
@@ -1100,20 +1129,26 @@ def frontier_pass(dry_run: bool = False) -> None:
 
 
 def manage_pass(dry_run: bool = False) -> None:
-    """Viability, PR frontier and escalation rounds need a manager; terminal handoffs do not."""
-    try:
-        if dispatch.cfg.manager:
-            viability_pass(dry_run)
-            frontier_pass(dry_run)
-            escalation_pass(dry_run)
-    finally:
-        handoff.handoff_pass(dry_run)
+    """Viability (a GitHub-wide label scan) runs on the triage host; frontier and escalation rounds, owned through the local journal, run on every host with a manager; terminal handoffs need no manager."""
+    with lifecycle.journal_read_session(dispatch.EVENTS):
+        try:
+            cfg = dispatch.cfg
+            shared = cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host
+            if shared:
+                dispatch.log(f"manage: viability skipped, triage host is {cfg.triage_host}")
+            if cfg.manager:
+                if not shared:
+                    viability_pass(dry_run)
+                frontier_pass(dry_run)
+                escalation_pass(dry_run)
+        finally:
+            handoff.handoff_pass(dry_run)
 
 
 def escalation_pass(dry_run: bool = False) -> None:
     cfg = dispatch.cfg
     issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,body,labels", "--limit", "1000"])
+                               "--json", "number,title,labels", "--limit", "1000"])
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"
@@ -1156,6 +1191,8 @@ def escalation_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"#{n}: would " + ("resume the pending manager FIX" if pending else
                                                      f"manage escalation round {round_number}"))
                     continue
+                if "body" not in issue:
+                    issue.update(dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "body"]))
                 if pending is not None:
                     execution.commit()
                     try:

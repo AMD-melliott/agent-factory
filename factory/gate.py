@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextvars
 import fcntl
 import fnmatch
 import json
@@ -19,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,12 +45,16 @@ CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
 MUTATION_PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the caller base, resolved by the gate
 MUTATION_PROOF_MAX_BYTES = 64 * 1024
+MUTATION_PROOF_STREAM = b"factory-mutation-proof-jsonl-v1\n"
 MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit total must exceed it
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                          "not_started", "cut_short", "broken")
 MUTATION_PROOF_KEYS = {"protocol", "version", "mode", "status", "reason", "exit", "files", "counts",
-                       "scope"}
+                       "scope", "hot", "timeout_mutants"}
 SKIP_NO_FACTORY_CODE = "SKIP (no changed factory code)"
+# Fixed host namespace: never under a repo, gate.lock, or the gate's private TMPDIR.
+MUTATION_SLOT_PREFIX = Path("/tmp/factory-mutation")
+_MUTATION_SLOT_FDS = contextvars.ContextVar("factory_mutation_slot_fds", default=())
 
 
 def configure(c: Config) -> None:
@@ -78,6 +84,7 @@ def timed(
     extra_env: dict[str, str] | None = None, cwd: Path | None = None,
     pythonpath: Path | None = None,
     proof_path: Path | None = None, proof_base: str | None = None,
+    unittest_path: Path | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a command with the per-check timeout (`timeout`, when given, for this call only).
 
@@ -100,6 +107,9 @@ def timed(
     # Only the gate names a completion-record path, and only for the opted-in check.
     env.pop(MUTATION_PROOF_ENV, None)
     env.pop(MUTATION_PROOF_BASE_ENV, None)
+    env.pop("FACTORY_UNITTEST_RESULT", None)
+    if unittest_path is not None:
+        env["FACTORY_UNITTEST_RESULT"] = str(unittest_path)
     if proof_path is not None:
         env[MUTATION_PROOF_ENV] = str(proof_path)
         if proof_base is not None:
@@ -109,6 +119,7 @@ def timed(
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         encoding="utf-8", errors="replace", start_new_session=True, env=env,
+        pass_fds=_MUTATION_SLOT_FDS.get(),
     )
     if execution:
         execution.child(proc.pid)
@@ -200,10 +211,12 @@ def sweep_abandoned(directory: Path | None = None, limit: int = SWEEP_LIMIT) -> 
     return removed
 
 
-def run(cmd: list[str], timeout: int | None = None) -> tuple[bool, str]:
+def run(
+    cmd: list[str], timeout: int | None = None, unittest_path: Path | None = None,
+) -> tuple[bool, str]:
     """Run a configured check (inside the host `check_wrap`, if any); return (passed, combined output)."""
     with scratch() as extra:
-        proc = timed(_wrapped(cmd), timeout, configured=True, extra_env=extra)
+        proc = timed(_wrapped(cmd), timeout, configured=True, extra_env=extra, unittest_path=unittest_path)
     execution = lifecycle.current()
     if execution and proc.returncode != 0 and execution.outcome == "completed":
         execution.outcome = "product_feedback"
@@ -230,7 +243,8 @@ def _proof_counts(counts: object) -> dict[str, int] | None:
 
 
 def read_mutation_proof(
-    data: bytes | None, returncode: int, expected: mutation_scope.Scope,
+    data: bytes | dict | None, returncode: int, expected: mutation_scope.Scope,
+    *, evidence: list[str] | None = None,
 ) -> tuple[str, str]:
     """`("PASS" | SKIP_NO_FACTORY_CODE | "FAIL", why)` from a mutation-v1 completion record.
 
@@ -238,37 +252,54 @@ def read_mutation_proof(
     incomplete or self-contradictory record fails, as does one whose `exit` differs from
     the observed returncode (the gate reports a timeout as 124, a signal as negative), and
     a skip or complete record whose scope or files differ from `expected`, the gate's own
-    factory.mutation_scope computation for the caller's base."""
+    factory.mutation_scope computation for the caller's base. `evidence` receives validated
+    hot/timeout details for incomplete/error records, separately from their summary."""
     if data is None:
         return "FAIL", "missing completion record"
-    if len(data) > MUTATION_PROOF_MAX_BYTES:
-        return "FAIL", "oversized completion record"
-    try:
-        record = json.loads(data)
-    except ValueError:
-        return "FAIL", "malformed completion record"
+    if isinstance(data, dict):  # assembled from individually bounded JSON-lines frames
+        record = data
+    else:
+        if len(data) > MUTATION_PROOF_MAX_BYTES:
+            return "FAIL", "oversized completion record"
+        try:
+            record = json.loads(data)
+        except ValueError:
+            return "FAIL", "malformed completion record"
     if not isinstance(record, dict) or record.keys() != MUTATION_PROOF_KEYS:
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
+    hot, timeout_mutants = record["hot"], record["timeout_mutants"]
     if (
         record["protocol"] != "factory-mutation-proof"
         or type(record["version"]) is not int or record["version"] != 1
         or type(record["exit"]) is not int
         or not all(isinstance(record[key], str) and record[key] for key in ("mode", "status", "reason"))
         or counts is None
+        or not isinstance(hot, int) or isinstance(hot, bool) or hot < 0
+        or not isinstance(timeout_mutants, list)
+        or not all(isinstance(identity, str) and identity for identity in timeout_mutants)
+        or len(timeout_mutants) != counts["timeouts"]
         or not isinstance(files, list) or not all(isinstance(path, str) and path for path in files)
     ):
         return "FAIL", "malformed or unsupported completion record"
+    timeout_details = (f"\n{hot} changed-line mutants" if hot else "")
+    timeout_details += "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if record["exit"] != returncode:
-        return "FAIL", f"record exit {record['exit']} contradicts observed exit {returncode}"
+        return "FAIL", (f"record exit {record['exit']} contradicts observed exit {returncode}"
+                        f"{timeout_details}")
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
     if status not in {"skip", "complete"}:
+        if evidence is not None:
+            evidence.append(timeout_details)
         return "FAIL", f"{status} ({reason})"
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
+    if counts["ran"] < hot:
+        return "FAIL", (f"incomplete hot coverage: ran {counts['ran']} of {hot} "
+                        f"changed-line mutants{timeout_details}")
     if status == "skip":
         if (applicable == 0 and reason == "no-applicable-files" and not files
                 and not any(counts.values()) and returncode == 0):
@@ -292,25 +323,187 @@ def read_mutation_proof(
     ):
         return "FAIL", "contradictory complete record"
     if blocking:
-        return "FAIL", f"complete with {blocking} blocking survivors"
+        return "FAIL", f"complete with {blocking} blocking survivors{timeout_details}"
     if counts["planned"] == 0:
         return "PASS", (f"complete: 0 mutation candidates enumerated on {applicable} applicable "
                         f"changed lines (not a skip)")
     # Timeout-scored kills are the runner's legacy scoring, disclosed rather than re-judged.
     return "PASS", (f"complete: ran {counts['ran']} of {counts['planned']} mutants, "
                     f"{counts['killed']} killed ({counts['timeouts']} by timeout), "
-                    f"{counts['survived']} survived")
+                    f"{counts['survived']} survived{timeout_details}")
 
 
-def _read_proof_file(path: Path) -> bytes | None:
+def _read_proof_file(path: Path) -> bytes | dict | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as exc:
         return f"unreadable: {exc}".encode()  # parsed as malformed: fails closed
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read(MUTATION_PROOF_MAX_BYTES + 1)
+    try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b"unreadable: completion record is not a regular file"
+        if os.pread(fd, len(MUTATION_PROOF_STREAM), 0) == MUTATION_PROOF_STREAM:
+            os.lseek(fd, len(MUTATION_PROOF_STREAM), os.SEEK_SET)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                frames = iter(lambda: stream.readline(MUTATION_PROOF_MAX_BYTES), b"")
+                header = next(frames, b"")
+                if not header.endswith(b"\n"):
+                    raise ValueError("unterminated or oversized completion header")
+                record = json.loads(header)
+                if not isinstance(record, dict) or record.get("timeout_mutants") != []:
+                    raise ValueError("malformed completion header")
+                for frame in frames:
+                    if not frame.endswith(b"\n"):
+                        raise ValueError("unterminated or oversized timeout identity")
+                    record["timeout_mutants"].append(json.loads(frame))
+                return record
+        return os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        return f"unreadable: {exc}".encode()
+    finally:
+        os.close(fd)
+
+
+# Record-reading tests pass this stub; it does not name a producer. Every other
+# command that lacks the exact token `scripts/mutation.py` fails closed.
+_PLACEHOLDER_MUTATION_COMMANDS = (["mutation"],)
+
+
+def _provision_trusted_uv_environment(
+    uv: str, options: list[str], project: Path, environment: Path,
+) -> None:
+    """Build the base lock's dependency environment without installing the project.
+
+    `uv run` on 0.12.21 has no `--no-install-project` (that flag exists on `uv sync`).
+    Installing the temp checkout would try to build an incomplete project, and running
+    `uv` without the `run` subcommand drops the environment provisioning entirely.
+    """
+    command = [
+        uv, "sync", "--no-config", *options, "--project", str(project),
+        "--no-install-project", "--python", sys.executable,
+    ]
+    env = dict(os.environ)
+    env["UV_PROJECT_ENVIRONMENT"] = str(environment)
+    # uv writes cache lock files into TMPDIR; keep them beside the environment
+    # (not inside it: a pre-existing environment dir without a Python executable
+    # makes uv sync refuse the project venv) so a suite that isolates TMPDIR
+    # does not see leftover `uv-*.lock` files.
+    scratch = environment.parent / "uv-tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(scratch)
+    for name in ("UV_NO_SYNC", "VIRTUAL_ENV", "UV_CONFIG_FILE", "UV_PROJECT",
+                 "UV_WORKING_DIR", "UV_PYTHON"):
+        env.pop(name, None)
+    proc = subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise mutation_scope.ScopeError(
+            "trusted mutation environment provisioning timed out"
+        ) from None
+    if proc.returncode != 0:
+        detail = (out or "").strip() or f"exit {proc.returncode}"
+        raise mutation_scope.ScopeError(
+            f"trusted mutation environment could not be provisioned: {detail}"
+        )
+
+
+def _isolated_environment_paths(environment: Path) -> list[str]:
+    """Site paths from `environment` itself, not this interpreter's packaging scheme.
+
+    Debian and Ubuntu interpreters report a posix_local/dist-packages layout that does
+    not match a uv virtualenv's `lib/pythonX.Y/site-packages`. Glob that layout first.
+    A `python -I -S` probe is not used: without site.py the venv is never activated, so
+    sysconfig reports the base interpreter's site-packages when that directory exists.
+    """
+    paths = [
+        str(path)
+        for pattern in ("lib/python*/site-packages", "lib64/python*/site-packages")
+        for path in environment.glob(pattern)
+        if path.is_dir()
+    ]
+    if not paths:
+        venv_python = environment / "bin" / "python"
+        if venv_python.exists():
+            try:
+                proc = subprocess.run(
+                    [str(venv_python), "-I", "-c",
+                     ("import sysconfig; print(sysconfig.get_path('purelib')); "
+                      "print(sysconfig.get_path('platlib'))")],
+                    check=False, capture_output=True, text=True, timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                proc = None
+            if proc is not None and proc.returncode == 0:
+                paths = [
+                    line.strip() for line in proc.stdout.splitlines()
+                    if line.strip() and Path(line.strip()).is_dir()
+                ]
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        raise mutation_scope.ScopeError(
+            "trusted mutation environment has no site-packages"
+        )
+    return paths
+
+
+def _trusted_mutation_command(
+    cmd: list[str], base: str, directory: Path,
+) -> list[str]:
+    """Run the proof producer, interpreter environment and imports from trusted inputs.
+
+    Keep cwd at the reviewed head: it supplies mutation targets, never producer code.
+    Python starts without site processing; the launcher explicitly adds only the isolated
+    environment provisioned from the base commit's frozen dependency configuration."""
+    if "scripts/mutation.py" not in cmd:
+        if cmd in _PLACEHOLDER_MUTATION_COMMANDS:
+            return cmd
+        raise mutation_scope.ScopeError(
+            "mutation proof command must name the producer as the exact token "
+            "`scripts/mutation.py`"
+        )
+    for name in ("scripts/mutation.py", "factory/__init__.py", "factory/mutation_scope.py"):
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
+    index = cmd.index("scripts/mutation.py")
+    uv = len(cmd) > 2 and Path(cmd[0]).name == "uv" and cmd[1] == "run"
+    if uv:
+        if cmd[index - 1] != "python":
+            raise mutation_scope.ScopeError("trusted mutation command has no Python entry point")
+        for name in ("pyproject.toml", "uv.lock"):
+            (directory / name).write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
+        environment = directory / "environment"
+        _provision_trusted_uv_environment(cmd[0], cmd[2:index - 1], directory, environment)
+        paths = _isolated_environment_paths(environment)
+    elif index == 1 and Path(cmd[0]).resolve() == Path(sys.executable).resolve():
+        # This interpreter's own paths, not parent.parent (which can resolve to a
+        # different /usr/bin/python and a Debian dist-packages layout).
+        import sysconfig
+        paths = list(dict.fromkeys(
+            path for path in (sysconfig.get_path("purelib"), sysconfig.get_path("platlib"))
+            if path and Path(path).is_dir()
+        ))
+        if not paths:
+            raise mutation_scope.ScopeError(
+                "trusted mutation environment has no site-packages"
+            )
+    else:
+        raise mutation_scope.ScopeError("unsupported trusted mutation command")
+    launcher = directory / "launch.py"
+    launcher.write_text(
+        "import runpy, sys\n"
+        f"sys.path[:0] = [{str(directory)!r}, *{paths!r}]\n"
+        f"runpy.run_path({str(directory / 'scripts/mutation.py')!r}, run_name='__main__')\n"
+    )
+    return [sys.executable, "-I", "-S", str(launcher), *cmd[index + 1:]]
 
 
 def _proof_run(
@@ -329,6 +522,10 @@ def _proof_run(
                             f"{', '.join(dirty[:20])}"), None
     with tempfile.TemporaryDirectory(prefix="factory-mutation-proof-") as directory:
         path = Path(directory) / "proof.json"
+        try:
+            cmd = _trusted_mutation_command(cmd, expected.base, Path(directory))
+        except mutation_scope.ScopeError as exc:
+            return "", "FAIL", f"trusted mutation producer unavailable: {exc}", expected
         limit = {} if duration is None else {"timeout": duration}
         # A configured check like any other: inside the host check wrap, with gitguard's
         # pinned Git paths stripped. A wrap that hides this directory leaves no record: FAIL.
@@ -336,16 +533,20 @@ def _proof_run(
             proc = timed(_wrapped(cmd), configured=True, extra_env=extra,
                          proof_path=path, proof_base=expected.base, **limit)
         data = _read_proof_file(path)
-    status, why = read_mutation_proof(data, proc.returncode, expected)
+    evidence: list[str] = []
+    status, why = read_mutation_proof(data, proc.returncode, expected, evidence=evidence)
+    why += "".join(evidence)
+    _, separator, details = why.partition("\n")
     try:
         after = mutation_scope.compute(expected.base)
         changed = mutation_scope.tracked_mismatches(expected.head, Path.cwd())
     except mutation_scope.ScopeError as exc:
         after, changed = exc, []
     if status != "FAIL" and after != expected:
-        status, why = "FAIL", "HEAD or the applicable scope changed during the run"
+        status, why = "FAIL", f"HEAD or the applicable scope changed during the run{separator}{details}"
     elif status != "FAIL" and changed:
-        status, why = "FAIL", f"tracked inputs changed during the run: {', '.join(changed[:20])}"
+        status, why = "FAIL", (f"tracked inputs changed during the run: "
+                               f"{', '.join(changed[:20])}{separator}{details}")
     return f"{proc.stdout}{proc.stderr}", status, why, expected
 
 
@@ -357,14 +558,16 @@ def run_mutation_proof(
     output, status, why, scope = _proof_run(cmd, base, duration)
     execution = lifecycle.current()
     if execution and execution.reason in {"check_timeout", "check_terminated_by_signal"}:
-        status, why = "FAIL", f"{execution.reason} overrides any completion record"
+        _, separator, details = why.partition("\n")
+        status, why = "FAIL", f"{execution.reason} overrides any completion record{separator}{details}"
     passed = status != "FAIL"
     if execution and not passed and execution.outcome == "completed":
         execution.outcome = "product_feedback"
         execution.reason = "configured_check_failed"
     binding = (f" base={scope.base} head={scope.head} scope={scope.fingerprint}"
                if passed and scope else "")
-    return passed, f"{output}\nmutation proof: {status} ({why})\n", status, binding
+    summary, separator, details = why.partition("\n")
+    return passed, f"{output}\nmutation proof: {status} ({summary}){separator}{details}\n", status, binding
 
 
 
@@ -410,6 +613,73 @@ def _release_exclusive(execution, lock) -> None:
     lock.close()
     execution.resource("released", GPU_LOCK, scope="host", blocking=True)
 
+
+@contextmanager
+def _mutation_slot(slots: int, execution):
+    started = time.monotonic()
+    lock = None
+    waiting = False
+    try:
+        while lock is None:
+            for index in range(slots):
+                path = MUTATION_SLOT_PREFIX.with_name(f"{MUTATION_SLOT_PREFIX.name}-{index}.lock")
+                candidate = path.open("a")
+                try:
+                    fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    candidate.close()
+                except BaseException:
+                    candidate.close()
+                    raise
+                else:
+                    lock = candidate
+                    break
+            if lock is None:
+                if not waiting:
+                    execution.wait("mutation_slot", mode="blocking", slots=slots)
+                    waiting = True
+                time.sleep(0.1)
+        execution.resource("acquired", path, scope="host", blocking=True)
+        execution.wait_end()
+        token = _MUTATION_SLOT_FDS.set((lock.fileno(),))
+        try:
+            # Share the flock's open file description with the mutation process.
+            # Parent interruption (even SIGKILL) cannot release a live child's slot.
+            yield time.monotonic() - started
+        finally:
+            _MUTATION_SLOT_FDS.reset(token)
+    finally:
+        if lock is not None:
+            lock.close()  # release without unlinking: other processes may hold this inode
+            execution.resource("released", path, scope="host", blocking=True)
+        execution.wait_end()
+
+
+
+def check_mutation_equivalents(checks: list[config.Check]) -> tuple[bool, str]:
+    """Validate configured registries during the attempt gate, before PR proof work."""
+    outputs = []
+    for check in checks:
+        index = check.run.index("scripts/mutation.py")
+        path = check.run[check.run.index("--equivalents") + 1]
+        # Use the established validator interface, not a version-specific CLI flag.
+        command = [
+            *check.run[:index], "-c",
+            ("import runpy, sys; producer = runpy.run_path(sys.argv[1]); "
+             "reviewed = producer['load_equivalents'](sys.argv[2]); "
+             "sys.exit(producer['stale_equivalents'](reviewed, set()))"),
+            check.run[index], path,
+        ]
+        passed, output = run(command)
+        outputs.append(output)
+        execution = lifecycle.current()
+        if execution:
+            for line in output.splitlines():
+                if line.startswith("relocated equivalent:"):
+                    execution.emit("equivalent-relocation", detail=line)
+        if not passed:
+            return False, "\n".join(outputs)
+    return True, "\n".join(outputs)
 
 
 def check_conflict_markers() -> tuple[bool, str]:
@@ -1098,6 +1368,7 @@ def toolchain() -> dict[str, str]:
 
 def execute(args: argparse.Namespace, execution) -> int:
     global CHECK_TIMEOUT
+    head = None
     host = toolchain()
     execution.emit("toolchain", **host)
     swept = sweep_abandoned()
@@ -1111,6 +1382,7 @@ def execute(args: argparse.Namespace, execution) -> int:
     audit = []  # the reviewed protected transition this run actually verified and exempted
 
     if args.tier == "attempt":
+        head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
         if not args.protected_override:
             passed, reason, detail = check_protected_paths(
                 args.base, args.upstream, args.add_only_override,
@@ -1150,28 +1422,108 @@ def execute(args: argparse.Namespace, execution) -> int:
     rank = config.CHECK_TIERS.index(args.tier)
     listed = [check for check in cfg.checks if config.CHECK_TIERS.index(check.when) >= rank]
     proofs: dict[str, tuple[str, str]] = {}  # check name -> (record-decided status, binding)
+    proof_details: dict[str, str] = {}
+    slot_waits: dict[str, float] = {}
+    test_evidence: dict[str, dict] = {}
+    unittest_checks: set[str] = set()
 
     def proved(check: config.Check) -> bool:
         return args.mutation_proof and check.proof == config.MUTATION_PROOF
 
     def command(check: config.Check) -> list[str]:
         blocking = args.blocking_mutation and (check.name == "mutation" or proved(check))
-        return [*check.run, *(["--blocking"] if blocking else [])]
+        cmd = [*check.run, *(["--blocking"] if blocking else [])]
+        if rank:
+            return cmd
+        entry = 0
+        if (Path(cmd[0]).name, *cmd[1:2]) == ("uv", "run"):
+            # Leave unknown wrappers/options alone rather than rewrite their arguments.
+            entry = next((i for i in range(2, len(cmd)) if cmd[i] not in {
+                "--frozen", "--no-managed-python", "--no-project", "--offline",
+            }), entry)
+        if cmd[entry].startswith("-") or not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(cmd[entry]).name):
+            return cmd
+        for index in range(entry + 1, len(cmd)):
+            if cmd[index:index + 2] == ["-m", "unittest"]:
+                unittest_checks.add(check.name)
+                cmd[index:index + 2] = ["-c", (
+                    "import json, os, unittest\n"
+                    "class Result(unittest.TextTestResult):\n"
+                    "    def addSkip(self, test, reason):\n"
+                    "        super().addSkip(test, reason)\n"
+                    "        self.records.append({'id': test.id(), 'name': str(test), 'reason': reason})\n"
+                    "    def startTestRun(self):\n"
+                    "        self.records = []\n"
+                    "    def stopTestRun(self):\n"
+                    "        with open(os.environ['FACTORY_UNITTEST_RESULT'], 'w') as stream:\n"
+                    "            json.dump({'testsRun': self.testsRun, 'skipped': self.records}, stream)\n"
+                    "class Runner(unittest.TextTestRunner):\n"
+                    "    def __init__(self, **kwargs):\n"
+                    "        super().__init__(resultclass=Result, **kwargs)\n"
+                    "unittest.main(module=None, testRunner=Runner)\n"
+                )]
+                return cmd
+            if not re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-(?:W|X).+", cmd[index]):
+                return cmd  # a script, another module, or unsupported interpreter option
+        return cmd
 
     def run_proved(check: config.Check) -> tuple[bool, str]:
         duration = args.mutation_duration
         cmd = [*command(check), *([] if duration is None else ["--duration", str(duration)])]
         passed, output, status, binding = run_mutation_proof(cmd, args.base, duration)
         proofs[check.name] = (status, binding)
+        output, _, details = output.rpartition("\nmutation proof: ")
+        proof_details[check.name] = f"mutation proof: {details}"
         return passed, output
 
-    configured = [
-        (check.name, (lambda c=check: run_proved(c)) if proved(check) else (lambda c=check: run(command(c), c.timeout)))
-        for check in listed
+    def run_configured(check: config.Check) -> tuple[bool, str]:
+        cmd = command(check)
+        if check.name in unittest_checks:
+            # A wrapped check gets a private /tmp (bwrap-sandbox.sh): its record lives under the
+            # checkout's .factory/, which the wrap binds read-write with the checkout.
+            records = Path.cwd() / ".factory" if _check_wrap() else None
+            if records is not None:
+                records.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="factory-unittest-", dir=records) as directory:
+                record = Path(directory) / "result.json"
+                record.touch()
+                passed, output = run(cmd, check.timeout, unittest_path=record)
+                try:
+                    evidence = json.loads(record.read_text())
+                    if (
+                        not isinstance(evidence["testsRun"], int)
+                        or isinstance(evidence["testsRun"], bool)
+                        or evidence["testsRun"] < 0
+                        or not isinstance(evidence["skipped"], list)
+                        or not all(
+                            isinstance(skip["name"], str) and isinstance(skip["reason"], str)
+                            for skip in evidence["skipped"]
+                        )
+                    ):
+                        raise ValueError("invalid unittest result record fields")
+                    test_evidence[check.name] = evidence
+                except (ValueError, OSError, KeyError, TypeError) as error:
+                    return False, output + f"\nunittest result record unavailable: {error}"
+                return passed, output
+        fn = (lambda: run_proved(check)) if proved(check) else (lambda: run(command(check), check.timeout))
+        mutation = (check.name == "mutation" or check.proof == config.MUTATION_PROOF
+                    or "scripts/mutation.py" in check.run)
+        if args.tier != "pr" or cfg.mutation_slots is None or not mutation:
+            return fn()
+        with _mutation_slot(cfg.mutation_slots, lifecycle.current()) as waited:
+            slot_waits[check.name] = waited
+            return fn()
+
+    configured = [(check.name, lambda c=check: run_configured(c)) for check in listed]
+    registries = [
+        check for check in cfg.checks
+        if "scripts/mutation.py" in check.run and "--equivalents" in check.run
     ]
     plan_checks = {check.name for check in listed if PLAN_CHECK_MODULE in check.run}
     checks = [
         ("conflict-markers", check_conflict_markers),
+        *([("mutation-equivalents", lambda: check_mutation_equivalents(registries))]
+          if registries else []),
         *configured,
         ("leak-scan", lambda: check_leaks(args.upstream[0] if args.upstream else args.base)),
     ] if args.tier == "attempt" else configured
@@ -1223,7 +1575,10 @@ def execute(args: argparse.Namespace, execution) -> int:
                    for name, (status, binding) in proofs.items()]
     lines = [
         "# Gate report" if args.tier == "attempt" else f"# Gate report ({args.tier} tier)", "",
-        *([*proof_lines, ""] if proof_lines else []), "## Host toolchain",
+        *([f"Head SHA: {head}", ""] if head is not None else []),
+        *([*proof_lines, ""] if proof_lines else []),
+        *[f"Mutation slot wait: {name} {waited:.3f}s" for name, waited in slot_waits.items()],
+        "## Host toolchain",
         f"ROCm: {host['rocm']}", f"Kernel: {host['kernel']}", f"amdgpu: {host['amdgpu']}", "",
         *audit,
     ]
@@ -1231,7 +1586,16 @@ def execute(args: argparse.Namespace, execution) -> int:
         lines[-1:-1] = [f"Removed {len(swept)} check scratch dir(s) a killed earlier gate left behind."]
     for name, status, _ in results:
         lines.append(f"- {name}: {status}")
+    for name, details in proof_details.items():
+        lines += ["", f"## {name} proof", "```", details.rstrip(), "```"]
     for name, status, output in results:
+        if not rank and status == "PASS" and name in test_evidence:
+            record = test_evidence[name]
+            evidence = [
+                f"{skip['name']} ... skipped {skip['reason']!r}" for skip in record["skipped"]
+            ]
+            evidence.append(f"Ran {record['testsRun']} tests")
+            lines += ["", f"## {name} test evidence", "```", *evidence, "```"]
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
         if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):

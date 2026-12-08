@@ -20,7 +20,7 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from factory import __version__, config, lifecycle, platform_identity
+from factory import __version__, claims, config, lifecycle, platform_identity
 from factory.config import (
     BANDS_NAME,
     CONFIG_NAME,
@@ -50,9 +50,9 @@ def sh(
 
 
 def gh_login(env: dict[str, str]) -> str:
-    """`gh api user` login under `env`; empty when gh cannot authenticate."""
-    proc = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=env, capture_output=True, text=True, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    """`gh api user` login under `env`; raise if the lookup fails."""
+    proc = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=env, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
 
 
 def _ssh_key_material(root: Path, configured: str) -> str | None:
@@ -368,7 +368,8 @@ def _listener_conflicts(local: str, target: str) -> bool:
 
 
 def _wildcard_held(port: int) -> bool:
-    """Whether a wildcard listener covers `port`; raises OSError when it cannot tell."""
+    """Whether a wildcard listener covers IPv4 `port`; raises OSError when it cannot tell."""
+    covers_ipv4 = True  # IPv4 is probed first; a dual-stack holder also collides there.
     for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
         with socket.socket(family, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -379,7 +380,8 @@ def _wildcard_held(port: int) -> bool:
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE:
                     raise
-                return True
+                return covers_ipv4
+        covers_ipv4 = False
     return False
 
 
@@ -403,8 +405,8 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
                 return False, dashboard_port_error(cfg, host, port, f"cannot be bound: {exc.strerror or exc}")
             collision = True
 
-        # Darwin has no `ss`. There, the target bind plus both wildcard probes
-        # succeeding is the positive evidence that nothing serves host:port.
+        # Darwin has no `ss`. The target bind and absence of an IPv4 wildcard
+        # collision are positive evidence that nothing serves the IPv4 host:port.
         # (A `0.0.0.0` host collides with its own held probe and stays closed.)
         if not collision and platform_identity.darwin():
             return True, f"available on {host}"
@@ -414,7 +416,7 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
         try:
             listeners = sh(["ss", "-ltnp", f"sport = :{port}"])
         except OSError as exc:
-            return False, dashboard_port_error(cfg, host, port, f"could not be checked (ss: {exc})")
+            return False, dashboard_port_error(cfg, host, port, _ss_failure(exc))
         if listeners.returncode != 0:
             detail = listeners.stderr.strip() or str(listeners.returncode)
             return False, dashboard_port_error(cfg, host, port, f"could not be checked (ss: {detail})")
@@ -631,6 +633,12 @@ def doctor(argv: list[str]) -> int:
                f"both factory/config.toml and agent-factory/config.toml exist; "
                f"active: {config.host_config_path()}; legacy config is ignored")
 
+    from factory import darwin_observer
+
+    abi_problem = darwin_observer.abi_problem()
+    if abi_problem:
+        report(False, "Darwin observer ABI", abi_problem)
+
     present = (cfg.root / CONFIG_NAME).exists()
     report(present, f"{CONFIG_NAME} present", "" if present else "run `factory init`")
     tracked = sh(["git", "ls-files", "--error-unmatch", CONFIG_NAME], cwd=cfg.root).returncode == 0
@@ -673,6 +681,7 @@ def doctor(argv: list[str]) -> int:
     unset = unset_repo_keys(cfg.raw_repo)
     if unset:
         report(None, "defaults in effect", ", ".join(unset), info=True)
+    report(None, "dispatch.max_active", str(cfg.max_active), info=True)
     report_stage_success(cfg, report)
     if cfg.watch_bands:
         from factory import watch
@@ -696,6 +705,10 @@ def doctor(argv: list[str]) -> int:
         report(True, "host_name", cfg.host_name, info=True)
     if cfg.triage_host is not None:
         report(True, "triage_host", cfg.triage_host, info=True)
+    if cfg.land_host is not None:
+        report(True, "land_host", cfg.land_host, info=True)
+    if cfg.release_host is not None:
+        report(True, "release_host", cfg.release_host, info=True)
     if cfg.host_name is not None or any(
         isinstance(section, dict) and "claim_ttl" in section
         for section in effective_host_sections
@@ -711,17 +724,37 @@ def doctor(argv: list[str]) -> int:
     if drift := config.engine_drift(cfg):
         report(None, "installed engine", drift)
 
-
     for tool in ("git", "gh"):
         report(shutil.which(tool) is not None, f"{tool} on PATH")
     auth = sh(["gh", "auth", "status"])
     report(auth.returncode == 0, "gh authenticated", "" if auth.returncode == 0 else (auth.stderr.strip().splitlines() or ["?"])[-1])
+    dispatcher_environment = {
+        **os.environ,
+        **cfg.install["env"],
+        **cfg.install.get("dispatch_env", {}),
+    }
+    def github_json(argv: list[str]) -> object:
+        result = sh(["gh", *argv], env=dispatcher_environment)
+        result.check_returncode()
+        return json.loads(result.stdout)
+
+    try:
+        host_problem = claims.repository_host_problem(cfg.repo, cfg.host_name, github_json)
+    except claims.HostSetupError as exc:
+        host_problem = str(exc)
+    report(host_problem is None, "host claims", host_problem or "repository host claims match dispatcher setup")
     if signing := ssh_signing_key_status(cfg):
         registered, detail = signing
         report(registered, "SSH signing key registered", detail)
     if dispatch_env := cfg.install.get("dispatch_env"):
-        dispatcher = gh_login({**os.environ, **cfg.install["env"], **dispatch_env})
-        dashboard = gh_login(config.dashboard_env(cfg))
+        try:
+            dispatcher = gh_login({**os.environ, **cfg.install["env"], **dispatch_env})
+        except subprocess.CalledProcessError:
+            dispatcher = ""
+        try:
+            dashboard = gh_login(config.dashboard_env(cfg))
+        except subprocess.CalledProcessError:
+            dashboard = ""
         same = dispatcher.casefold() == dashboard.casefold()
         report_dispatch(
             bool(dispatcher and dashboard) and not same, "GitHub identities",
@@ -778,6 +811,9 @@ def doctor(argv: list[str]) -> int:
 
     for label, argv_t in cfg.workers.items():
         report_dispatch(which(argv_t[0]) is not None, f"worker `{label}`: {argv_t[0]}", on_path)
+        model = cfg.worker_model(label)
+        report_dispatch(model is not None, f"worker `{label}` model",
+                        model or "model is not explicit; pin --model in the worker command")
         probe = cfg.worker_probe.get(label)
         report_dispatch(True if probe else None, f"worker `{label}` login check", f"probe: {probe[0]}" if probe else (
             f"no `[workers.{label}] probe`: its login is unverified until a launch fails, "
@@ -834,8 +870,19 @@ def doctor(argv: list[str]) -> int:
         f"{cfg.llm_url} ({detail})" if alive else f"{cfg.llm_url} ({detail}); `factory triage` will not run",
     )
 
-    timer = sh(["systemctl", "--user", "is-active", f"{cfg.unit}.timer"]).stdout.strip()
-    report(True if timer == "active" else None, f"systemd timer {cfg.unit}.timer", timer or "not installed (factory install)")
+    def timer_state(unit: str) -> str | None:
+        if shutil.which("systemctl") is None:
+            return None
+        try:
+            return sh(["systemctl", "--user", "is-active", unit]).stdout.strip()
+        except OSError:
+            return None
+
+    timer = timer_state(f"{cfg.unit}.timer")
+    if timer is None:
+        report(None, f"systemd timer {cfg.unit}.timer", "n/a (launchd)", info=True)
+    else:
+        report(True if timer == "active" else None, f"systemd timer {cfg.unit}.timer", timer or "not installed (factory install)")
     if cfg.apply_unit:
         loaded = sh(["systemctl", "--user", "show", "--property=LoadState", "--value", cfg.apply_unit]).stdout.strip()
         started = "started after each pass" if cfg.dispatch_unit else f"started by {cfg.unit}.timer (dispatch is off on this host)"
@@ -846,12 +893,15 @@ def doctor(argv: list[str]) -> int:
                "`factory install` refuses until [apply].enabled and [install].apply are on")
     if cfg.triage_service:
         probe_timer = f"{cfg.unit}-triage-probe.timer"
-        active = sh(["systemctl", "--user", "is-active", probe_timer]).stdout.strip()
-        report(
-            True if active == "active" else None,
-            "triage liveness probe",
-            f"{probe_timer} {active}" if active else "not installed (factory install)",
-        )
+        active = timer_state(probe_timer)
+        if active is None:
+            report(None, "triage liveness probe", "n/a (launchd)", info=True)
+        else:
+            report(
+                True if active == "active" else None,
+                "triage liveness probe",
+                f"{probe_timer} {active}" if active else "not installed (factory install)",
+            )
     else:
         report(
             None,
@@ -1108,7 +1158,7 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
     # At boot the user manager's PATH is the systemd default (no ~/.local/bin),
     # so gh/omp/codex vanish; carry the installing shell's PATH into the units.
     # [install].env (host config) adds one line each: policy such as UV_EXCLUDE_NEWER.
-    # [install].dispatch_env goes only into the triage+dispatcher unit: its GitHub identity.
+    # [install].dispatch_env goes into ticket and landing units: their GitHub identity.
     env = f"Environment=PATH={os.environ['PATH']}\n"
     env += "".join(systemd_environment(k, v) for k, v in cfg.install["env"].items())
     dispatch_env = env + "".join(systemd_environment(k, v) for k, v in cfg.install.get("dispatch_env", {}).items())
@@ -1134,6 +1184,19 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             f"[Unit]\nDescription=Run the factory pass for {cfg.repo} every {every}\n\n"
             f"[Timer]\nOnBootSec=5min\nOnUnitActiveSec={every}\nRandomizedDelaySec=90\n\n"
             f"[Install]\nWantedBy=timers.target\n"
+        ),
+        f"{cfg.unit}-land.service": (
+            # Landing merges too: it starts the apply unit on the way out and waits behind a
+            # running apply, exactly like the full pass.
+            f"[Unit]\nDescription=factory landing for {cfg.repo} (one pass)\n{order}\n"
+            f"[Service]\nType=oneshot\nWorkingDirectory={cfg.root}\n{dispatch_env}"
+            f"ExecCondition={exe} drain-check\n"
+            f"ExecStart={exe} dispatch --land-only\n{trigger}"
+        ),
+        f"{cfg.unit}-land.timer": (
+            f"[Unit]\nDescription=Land approved factory PRs for {cfg.repo} every 2 minutes\n\n"
+            "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=2min\n\n"
+            "[Install]\nWantedBy=timers.target\n"
         ),
         f"{cfg.unit}-dashboard.service": (
             f"[Unit]\nDescription=factory dashboard for {cfg.repo}\nAfter=network.target\n\n"
@@ -1207,6 +1270,14 @@ def apply_only_units(cfg: config.Config, every: str, exe: str, dispatch_env: str
     }
 
 
+def _ss_failure(exc: OSError) -> str:
+    """Reason for a dashboard-port row when `ss` could not run (defined below the doctor rows so their line numbers stay put)."""
+    if isinstance(exc, FileNotFoundError) and platform_identity.darwin():
+        # The bind already proved something holds the port; macOS has no `ss` to name it.
+        return "is in use by an unknown process (`ss` is not available on this platform)"
+    return f"could not be checked (ss: {exc})"
+
+
 def systemctl(*args: str) -> None:
     proc = sh(["systemctl", "--user", *args])
     if proc.returncode != 0:
@@ -1216,7 +1287,7 @@ def systemctl(*args: str) -> None:
 def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
-        description="Install systemd user units: a dispatcher timer and, optionally, the dashboard. "
+        description="Install systemd user units: dispatcher and landing timers and, optionally, the dashboard. "
         "Defaults come from [install] in the host config; [install].python selects the service "
         "interpreter. --print only renders units and does not validate the interpreter.",
     )
@@ -1356,6 +1427,8 @@ def install(argv: list[str]) -> int:
                 print(f"removed {udir / name}")
     systemctl("daemon-reload")
     activation = [f"{cfg.unit}.timer"]
+    if cfg.dispatch_unit is not None:  # an apply-only host lands nothing
+        activation.append(f"{cfg.unit}-land.timer")
     if probe_on:
         activation.append(probe_timer)
     if eval_on:

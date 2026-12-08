@@ -154,5 +154,15 @@ class WatchLifecycleTest(unittest.TestCase):
         row = lifecycle.read_events(dispatch.EVENTS)[-1]
         self.assertEqual((row["issue"], row["repo"], row["closed"]), (20, "acme/factory", True))
 
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
+
+
 if __name__ == "__main__":
     unittest.main()

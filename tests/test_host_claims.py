@@ -18,6 +18,7 @@ from unittest import mock
 
 from factory import dispatch, lifecycle, triage
 from factory.config import Config
+from tests.gh_helpers import owner_state_default, owner_state_json
 
 
 class FakeGitHub:
@@ -70,6 +71,8 @@ class FakeGitHub:
                 if host not in self.fresh_hosts:
                     self.fresh_hosts.add(host)
                     barrier = self.fresh_barrier
+            elif (default := owner_state_default(args)) is not NotImplemented:
+                result = default
             elif args[0] == "api":
                 endpoint = next(arg for arg in args if arg.startswith("repos/"))
                 if endpoint.endswith("/comments") and "--method" not in args:
@@ -135,6 +138,9 @@ class HostClaimRaceTest(unittest.TestCase):
         self.github = FakeGitHub()
         self.launched = []
         self.enterContext(mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+        # Handoff's timeline reader is shared by the cloned dispatch modules.
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=AssertionError)))
+        self.enterContext(mock.patch.object(dispatch, "REPO", "local/claims", create=True))
 
     def dispatcher(self, host, claim_ttl="2h"):
         # Separate module state and lock directories model independent host processes.
@@ -168,6 +174,13 @@ class HostClaimRaceTest(unittest.TestCase):
         }
         for name, value in patches.items():
             self.enterContext(mock.patch.object(module, name, value))
+        # Pre-existing PRs in this harness represent completed attempts. Tests
+        # of interruption publish their claim/PR after constructing the dispatcher.
+        if self.github.open_prs and (owner := module.elected_host_claim(module.host_claims(7))) \
+                and owner["host"] == host:
+            execution = f"fixture-completed-{owner['nonce']}"
+            module.record("claimed", ticket=7, claim_nonce=owner["nonce"], execution_id=execution)
+            module.record("approved", ticket=7, execution_id=execution)
         return module
 
     def launch(self, host):

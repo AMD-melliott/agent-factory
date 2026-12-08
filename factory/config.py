@@ -74,9 +74,9 @@ DEFAULT_LEAK_PATTERN = (r"\.(?:corp|internal|intranet|lan)\b|\bconfidential\b|\b
                         # tokens, Anthropic keys, 1Password service-account tokens.
                         r"|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}"
                         r"|\bsk-ant-[A-Za-z0-9_-]{20,}|\bops_eyJ[A-Za-z0-9_-]{20,}")
-DEFAULT_WORKER = ["omp", "-p", "--cwd", "{cwd}", "@{prompt}"]
-DEFAULT_WORKER_MODEL = "openai-codex/gpt-5.6-sol"
-DEFAULT_CHORE_WORKER = ["droid", "exec", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+DEFAULT_WORKER_MODEL = "openai-codex/gpt-6.1-sol"
+DEFAULT_WORKER = ["omp", "-p", "--model", DEFAULT_WORKER_MODEL, "--cwd", "{cwd}", "@{prompt}"]
+DEFAULT_CHORE_WORKER = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
 DEFAULT_REVIEWER = ["omp", "-p", "--no-session", "--no-tools", "--no-extensions",
                     "--no-skills", "--no-rules", "--model", "anthropic/claude-fable-5-1", "{prompt}"]
 DEFAULT_SECOND_REVIEWER = ["omp", "-p", "--no-session", "--no-tools", "--no-extensions",
@@ -97,7 +97,8 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # upstream never come from here. Everything else is left for other tools (District).
 # `worker_wrap` and `check_wrap` are host-only: a committed table is refused, never merged.
 # `leak_scan.extra` is read from both and concatenated: host terms only add to the scan.
-HOST_TABLES = frozenset({"triage", "workers", "worker_wrap", "check_wrap", "manager", "install", "prices", "investigation", "publisher", "watch"})
+HOST_TABLES = frozenset({"triage", "workers", "worker_wrap", "check_wrap", "manager", "install", "prices",
+                         "investigation", "publisher", "watch", "bot_owners"})
 # `apply.env` is credential-shaped like `install.env` -- host-owned so it
 # never lives in the committed repo file -- but `apply.enabled`/`apply.dir`
 # are policy about this repo (does merging it trigger terraform apply, and
@@ -105,15 +106,17 @@ HOST_TABLES = frozenset({"triage", "workers", "worker_wrap", "check_wrap", "mana
 # `apply.github_logins` (the accounts apply may act as on GitHub) is host-only: a
 # committed value is refused, so a merged PR can never widen who apply posts as.
 # `review.command`/`second_command`/`json_mode` are host-only; `review.policy` (REVIEW.md) is repo-owned.
-HOST_KEYS = {"dashboard": ("port",), "gate": ("lock",), "review": ("command", "second_command", "json_mode"), "apply": ("env", "github_logins")}
-HOST_SCALARS = ("host_name", "triage_host", "claim_ttl")
+HOST_KEYS = {"dashboard": ("port",), "gate": ("lock", "mutation_duration", "mutation_slots"),
+             "review": ("command", "second_command", "json_mode"), "apply": ("env", "github_logins"),
+             "dispatch": ("max_active_cap",)}
+HOST_SCALARS = ("host_name", "triage_host", "land_host", "release_host", "claim_ttl")
 
 # Every key the loader reads, by table; `factory doctor` reports anything else.
 # `workers` is label-keyed, `gate.check` is a list of {name, run, exclusive, when}.
 KNOWN_KEYS = {
     "repo": ("slug", "upstream", "main"),
     "dispatch": ("max_active", "max_attempts", "budget_min", "idle_timeout", "exit_grace",
-                 "review_rounds", "cost_pattern", "signoff"),
+                 "review_rounds", "cost_pattern", "signoff", "max_active_cap"),
     "engine": ("yield_for_update",),
     "workers": None,
     "worker_wrap": ("command",),
@@ -125,7 +128,7 @@ KNOWN_KEYS = {
                 "bar_floor_human_rate", "bar_floor_first_pass"),
     "watch": ("enabled", "repo", "engine_repo", "labels", "host_failure_minutes"),
     "eval": ("max_cases", "max_tokens", "budget_min", "profile", "schedule"),
-    "gate": ("timeout", "lock", "check", "protected_paths", "add_only_paths"),
+    "gate": ("timeout", "mutation_duration", "mutation_slots", "lock", "check", "fixups", "protected_paths", "add_only_paths"),
     "leak_scan": ("pattern", "exclude", "extra"),
     "triage": ("url", "model", "key", "headers", "api", "timeout", "service", "max_tokens", "chat_template_kwargs"),
     "investigation": ("enabled", "allow_export", "url", "model", "key", "allow_loopback_http",
@@ -137,6 +140,7 @@ KNOWN_KEYS = {
     "apply": ("enabled", "dir", "env", "targets", "baseline", "supersession", "adapter", "verify", "diagnostics",
               "credential_warn_hours", "github_logins", "watch_paths"),
     "collaboration": ("fallback", "reasons", "components"),
+    "bot_owners": ("fallback", "roles"),
     "prices": None,
 }
 # Normalized numeric fields of an `llm-usage` event; a worker profile maps each to JSON paths.
@@ -163,6 +167,9 @@ BAND_TIERS = frozenset({"log", "diagnose", "act"})
 ROUTE_REASONS = ("requirements", "implementation", "ci", "unknown")
 # GitHub login, or `@org/team`. Syntax only: never proof of membership or authorization.
 OWNER = re.compile(r"@?(?P<login>[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)|(?P<team>@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100})")
+# Vetted non-human accounts only; login syntax and naming conventions do not prove bot ownership.
+BOT_OWNER_LOGINS = frozenset({"mikeroysoft-grok"})
+OWNER_ROLE = re.compile(r"[A-Za-z](?:[A-Za-z0-9 -]*[A-Za-z0-9-])?")
 
 
 class ConfigError(SystemExit):
@@ -431,9 +438,12 @@ class Config:
     release_bar_floor_human_rate: float = 0.10
     release_bar_floor_first_pass: float = 0.90
     checks: list[Check] = field(default_factory=list)
+    fixups: list[list[str]] = field(default_factory=list)
     protected_paths: list[str] = field(default_factory=list)
     add_only_paths: list[str] = field(default_factory=list)
     check_timeout: int = 1200
+    mutation_duration: float | None = None  # total seconds for an opted PR mutation proof check
+    mutation_slots: int | None = None  # host-wide concurrent PR mutation runs; None = uncapped
     lock: Path = Path("/tmp/factory.lock")  # host-wide: one GPU, many repos
     leak_pattern: str | None = DEFAULT_LEAK_PATTERN
     leak_exclude: list[str] = field(default_factory=list)
@@ -464,10 +474,14 @@ class Config:
     apply_supersession: str = "sequential"  # one of SUPERSESSION_MODES
     credential_warn_hours: float = 4.0  # doctor warns when an apply credential expires this soon
     apply_github_logins: tuple[str, ...] = ()  # host-only: logins apply's GitHub calls may run as
+    # Host-only role aliases and delivery fallback; absent preserves explicit login/team routing.
+    bot_owners: dict | None = None
     watch_bands: list[Band] = field(default_factory=list)
     raw_repo: dict = field(default_factory=dict)  # the committed file alone, before host layering
     host_name: str | None = None
     triage_host: str | None = None
+    land_host: str | None = None
+    release_host: str | None = None
     claim_ttl: str = "2h"
 
     @property
@@ -532,21 +546,13 @@ class Config:
         wrap = expand(self.check_wrap, cwd=str(cwd), root=str(self.root), repo=self.repo, home=str(Path.home()))
         return [*wrap, *argv]
 
-    def launch_command(self, worker: str) -> list[str]:
-        """The profile's command as launched: the built-in OMP default carries its pinned model."""
-        command = self.workers[worker]
-        if command == DEFAULT_WORKER:
-            return [*command[:2], "--model", DEFAULT_WORKER_MODEL, *command[2:]]
-        return list(command)
-
     def worker_model(self, worker: str) -> str | None:
         """Explicit model of the launched command, or None when the command leaves it implicit."""
         return self.worker_spec(worker, Path("{prompt}"), Path("{cwd}")).model
 
     def worker_spec(self, worker: str, prompt: Path, cwd: Path) -> WorkerSpec:
         """Everything one launch of `worker` uses; selection, audit and launch read this value."""
-        argv = expand([*self.worker_wrap, *self.launch_command(worker)], prompt=str(prompt), cwd=str(cwd),
-                      root=str(self.root), repo=self.repo, home=str(Path.home()))
+        argv = self.worker_command(worker, prompt, cwd)
         return WorkerSpec(
             profile=worker,
             argv=argv,
@@ -591,9 +597,10 @@ def command_model(command: list[str]) -> str | None:
     """Explicit ``--model`` value, or None when the command leaves it implicit."""
     for index, value in enumerate(command):
         if value == "--model" and index + 1 < len(command):
-            return command[index + 1]
+            model = command[index + 1]
+            return model if model and not model.startswith("-") else None
         if value.startswith("--model="):
-            return value.split("=", 1)[1]
+            return value.split("=", 1)[1] or None
     return None
 
 
@@ -750,6 +757,23 @@ def owner(value: object, where: str) -> str:
     if not match:
         raise ConfigError(f"{where}: expected a GitHub login or @org/team, got {value!r}")
     return match["login"] or match["team"]
+
+
+def bot_owner_settings(table: dict) -> dict:
+    """Host role destinations must be vetted bot logins, including the unknown-role fallback."""
+    if set(table) - {"fallback", "roles"}:
+        raise ConfigError("bot_owners: expected only fallback and roles")
+    roles = table.get("roles", {})
+    if not isinstance(roles, dict) or any(
+        not isinstance(role, str) or not OWNER_ROLE.fullmatch(role)
+        for role in roles
+    ):
+        raise ConfigError("bot_owners.roles must map role names to approved bot logins")
+    fallback = table.get("fallback")
+    for value in (fallback, *roles.values()):
+        if not isinstance(value, str) or value not in BOT_OWNER_LOGINS:
+            raise ConfigError("bot_owners roles and fallback require an approved bot login")
+    return {"roles": dict(roles), "fallback": fallback}
 
 
 def collaboration_settings(table: object) -> dict:
@@ -949,7 +973,7 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
             raise ConfigError("host publisher must be a table")
         if "investigation" in section and not isinstance(section["investigation"], dict):
             raise ConfigError("host investigation must be a table")
-        for table in ("worker_wrap", "check_wrap"):
+        for table in ("worker_wrap", "check_wrap", "bot_owners"):
             if table in section and not isinstance(section[table], dict):
                 raise ConfigError(f"{host_config_path()}: {table} must be a table")
     layered = merge(host_filter(host_sections[0]), host_filter(host_sections[1]))
@@ -980,7 +1004,11 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
     cfg.investigation = policy(raw.get("investigation", {}))
     from .investigation_publisher import policy as publisher_policy
     cfg.publisher = publisher_policy(raw.get("publisher", {}))
-    for key in ("host_name", "triage_host"):
+    if "bot_owners" in raw_repo:
+        raise ConfigError(f"{path}: bot_owners is host-only; set it in {host_config_path()}")
+    if "bot_owners" in layered:
+        cfg.bot_owners = bot_owner_settings(layered["bot_owners"])
+    for key in ("host_name", "triage_host", "land_host", "release_host"):
         value = layered.get(key)
         if value is not None and (
             not isinstance(value, str)
@@ -995,6 +1023,15 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
     cfg.upstream = repo_t.get("upstream") or None
     cfg.main = repo_t.get("main", cfg.main)
     cfg.max_active = int(dispatch.get("max_active", cfg.max_active))
+    if "max_active_cap" in raw_repo.get("dispatch", {}):
+        raise ConfigError(f"{path}: dispatch.max_active_cap is host-only; set it in "
+                          f'{host_config_path()} [defaults.dispatch] or [repo."<slug>".dispatch]')
+    host_dispatch = layered.get("dispatch", {})
+    if "max_active_cap" in host_dispatch:
+        cap = host_dispatch["max_active_cap"]
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+            raise ConfigError("dispatch.max_active_cap must be a positive integer")
+        cfg.max_active = min(cfg.max_active, cap)
     cfg.max_attempts = int(dispatch.get("max_attempts", cfg.max_attempts))
     cfg.budget_min = int(dispatch.get("budget_min", cfg.budget_min))
     cfg.idle_timeout = float(dispatch.get("idle_timeout", cfg.idle_timeout))
@@ -1196,6 +1233,31 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         cfg.collaboration = collaboration_settings(raw["collaboration"])
     cfg.prices = price_table(raw.get("prices", {}))
     cfg.check_timeout = int(gate.get("timeout", cfg.check_timeout))
+    if "mutation_duration" in gate:
+        duration = gate["mutation_duration"]
+        if (
+            isinstance(duration, bool) or not isinstance(duration, (int, float))
+            or not math.isfinite(duration) or duration <= 60
+        ):
+            raise ConfigError("gate.mutation_duration must be finite and greater than the 60s cleanup reserve")
+        cfg.mutation_duration = duration
+    if "mutation_slots" in raw_repo.get("gate", {}):
+        raise ConfigError(f"{path}: gate.mutation_slots is host-only; set it in "
+                          f'{host_config_path()} [defaults.gate] or [repo."<slug>".gate]')
+    if "mutation_slots" in gate:
+        slots = gate["mutation_slots"]
+        if type(slots) is not int or slots < 1:
+            raise ConfigError("gate.mutation_slots must be a positive integer")
+        cfg.mutation_slots = slots
+    fixups = gate.get("fixups", [])
+    if not isinstance(fixups, list) or any(
+        not isinstance(argv, list) or not argv
+        or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+        or not argv[0].strip()
+        for argv in fixups
+    ):
+        raise ConfigError("gate.fixups must be an array of nonempty argv arrays")
+    cfg.fixups = fixups
     for key in ("protected_paths", "add_only_paths"):
         paths = gate.get(key, [])
         if not isinstance(paths, list) or any(not isinstance(p, str) or not p for p in paths):
