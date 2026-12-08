@@ -7,7 +7,7 @@
 upstream = "upstream"
 
 [gate]
-protected_paths = [".factory.toml", "**/acceptance/**", "**/*review*prompt*", "TRACKING*", "**/TRACKING*", "scripts/privacy-check.py"]
+protected_paths = [".factory.toml", "mutation-equivalents.json", "**/acceptance/**", "**/*review*prompt*", "TRACKING*", "**/TRACKING*", "scripts/privacy-check.py"]
 add_only_paths = ["tests/**"]
 
 [[gate.check]]
@@ -48,9 +48,12 @@ run = [
     "mutation",
     "python",
     "scripts/mutation.py",
+    "--equivalents",
+    "mutation-equivalents.json",
 ]
 exclusive = false
 when = "pr"
+proof = "mutation-v1"
 
 # Fork only: this repository is public. Workers can't see the private denylist (the sandbox
 # home is empty), so the host sets FACTORY_PRIVACY_DENYLIST and exposes that file read-only to
@@ -70,7 +73,6 @@ theme = ".factory-dashboard.css"
 # repo-owned, so the host config cannot lower the default of 2.
 max_active = 1
 review_rounds = 3
-budget_min = 180  # TEMP for #489 / PR #538 until #564 lands; revert when #489 merges/closes or by Nov 4 8:30 AM PST
 
 [release]
 # Fork only: releases are cut upstream; a fork release would reuse upstream's version numbers.

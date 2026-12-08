@@ -5,6 +5,7 @@ Run: python -m unittest discover -s tests
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
@@ -29,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 # copy's directory so both copies agree on where the host config lives.
 XDG = Path(os.environ.get("FACTORY_TEST_XDG") or tempfile.mkdtemp())
 os.environ["FACTORY_TEST_XDG"] = os.environ["XDG_CONFIG_HOME"] = str(XDG)
+atexit.register(shutil.rmtree, XDG, ignore_errors=True)
 
 from datetime import UTC
 
@@ -38,6 +40,10 @@ from factory import __version__, config, lifecycle, manage, runtime_events
 # redirect every fixture's lifecycle rows (gate timeouts, review verdicts...) into the live
 # journal, where `factory watch` files them as factory bugs. Tests that need a context set one.
 os.environ.pop(lifecycle.CONTEXT_ENV, None)
+
+def tearDownModule() -> None:
+    shutil.rmtree(XDG, ignore_errors=True)
+
 
 
 def host_file(text: str) -> None:
@@ -218,7 +224,7 @@ class ConfigTest(unittest.TestCase):
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as d:
-            repo = make_repo(Path(d), "[journal]\nmax_mb = 1\nretention = 4\n")
+            repo = make_repo(Path(d).resolve(), "[journal]\nmax_mb = 1\nretention = 4\n")
             worktree = Path(d) / "worker"
             git(repo, "worktree", "add", "-q", str(worktree), "-b", "agent/1")
             path = repo / ".factory" / "events.jsonl"
@@ -2145,8 +2151,14 @@ PY
         for decision, body, expected in cases:
             with self.subTest(decision=decision, body=body):
                 repo, stubs, _ = self.scenario()
+                # Only an installed worker whose probe proves its login can be routed to (#662).
+                (Path(stubs) / "droid").write_text("#!/bin/sh\n")
+                (Path(stubs) / "droid").chmod(0o755)
                 command = ["printf", "%s", f"DECISION: {decision}\n{body}"]
                 (repo / config.CONFIG_NAME).write_text("[manager]\ncommand = " + json.dumps(command) + "\n")
+                with (repo / config.CONFIG_NAME).open("a") as settings:
+                    settings.write('[workers]\ndefault = ["false"]\n[workers.chore]\ncommand = ["droid"]\n'
+                                   "probe = " + json.dumps([sys.executable, "-c", "pass"]) + "\n")
                 result = factory(repo, "manage", path=stubs)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (Path(stubs) / "gh.log").read_text()
@@ -2170,6 +2182,7 @@ PY
                 settings = "[manager]\ncommand = " + json.dumps(command) + '\n[workers]\ndefault = ["false"]\n'
                 if configured:
                     settings += '[workers.chore]\ncommand = ["true"]\nwhen = "Mechanical edits only"\n'
+                    settings += "probe = " + json.dumps([sys.executable, "-c", "pass"]) + "\n"  # proves the login (#662)
                 (repo / config.CONFIG_NAME).write_text(settings)
                 result = factory(repo, "manage", path=stubs)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -2421,6 +2434,7 @@ PY
         (repo / config.CONFIG_NAME).write_text(
             "[manager]\ncommand = " + json.dumps(command)
             + '\n[workers]\ndefault = ["false"]\n[workers.ci-fix]\ncommand = ["fix-worker", "{prompt}"]\nwhen = "Red CI"'
+            + "\nprobe = " + json.dumps([sys.executable, "-c", "pass"])  # proves the login (#662)
             + "\n[review]\ncommand = " + json.dumps(["printf", review_output])
             + '\n[[gate.check]]\nname = "unit"\nrun = ["true"]\n[repo]\nslug = "acme/widgets"\n'
         )
@@ -2496,6 +2510,7 @@ esac
                     "[manager]\ncommand = " + json.dumps(command)
                     + '\n[workers]\ndefault = ["false"]\nchore = ["false"]'
                     + f'\n[workers.{worker}]\ncommand = ["fix-worker", "{{prompt}}"]\nwhen = "Red CI"'
+                    + "\nprobe = " + json.dumps([sys.executable, "-c", "pass"])  # proves the login (#662)
                     + "\n[review]\ncommand = " + json.dumps(["printf", review_output])
                     + '\n[[gate.check]]\nname = "unit"\nrun = ["' + ("true" if gate_ok else "false") + '"]\n'
                     + '\n[repo]\nslug = "acme/widgets"\n'
