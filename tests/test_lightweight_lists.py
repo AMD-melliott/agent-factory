@@ -357,6 +357,15 @@ class LightweightListsTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "saturat"):
             dispatch.list_issues(config.LABEL_HUMAN, "number")
 
+    def test_shared_session_label_filter_matches_exact_names(self):
+        rows = [
+            {"number": 1, "title": "later", "labels": [{"name": config.LABEL_HUMAN + "-later"}], "assignees": []},
+            {"number": 2, "title": "exact", "labels": [{"name": config.LABEL_HUMAN}], "assignees": []},
+        ]
+        with patch.object(dispatch, "gh_json", return_value=rows), dispatch.issue_list_session():
+            found = dispatch.list_issues(config.LABEL_HUMAN, "number")
+        self.assertEqual([row["number"] for row in found], [2])
+
     def test_refill_revalidates_body_revision_without_relisting(self):
         revision, body = "v1", "Blocked by: #99"
         lists, body_reads = [], []
